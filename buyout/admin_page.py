@@ -37,7 +37,7 @@ def _recent_changes():
         rows.append({
             "variant": quote.variant,
             "grade": quote.grade,
-            "old": czk(before.bid_czk) if before else "—",
+            "old": czk(before.bid_czk) if before else "-",
             "new": "no longer offered" if quote.bid_czk is None else czk(quote.bid_czk),
             "when": quote.observed_at,
             "missed": quote.trigger == QuoteTrigger.AGE,

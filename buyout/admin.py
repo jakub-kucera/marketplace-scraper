@@ -27,7 +27,7 @@ GRADE_ORDER = [g.value for g in Grade]
 
 def _bids(variant: BuyoutVariant) -> str:
     current = variant.current_quotes()
-    return " · ".join(f"{g} {czk(current[g].bid_czk)}" for g in GRADE_ORDER if g in current) or "—"
+    return " · ".join(f"{g} {czk(current[g].bid_czk)}" for g in GRADE_ORDER if g in current) or "-"
 
 
 def _with_quotes(queryset):
@@ -127,7 +127,7 @@ class BuyoutVariantAdmin(ModelAdmin):
     @staticmethod
     def _bid(obj: BuyoutVariant, grade: str) -> str:
         quote = obj.current_quotes().get(grade)
-        return czk(quote.bid_czk) if quote else "—"
+        return czk(quote.bid_czk) if quote else "-"
 
     @admin.display(description="A")
     def bid_a(self, obj: BuyoutVariant) -> str:
@@ -144,7 +144,7 @@ class BuyoutVariantAdmin(ModelAdmin):
     @admin.display(description="Their resale (B)")
     def resale_b(self, obj: BuyoutVariant) -> str:
         quote = obj.current_quotes().get("B")
-        return czk(quote.ask_czk) if quote else "—"
+        return czk(quote.ask_czk) if quote else "-"
 
 
 class BuyoutLinkInline(TabularInline):
@@ -168,13 +168,13 @@ class BuyoutLinkInline(TabularInline):
 
     @admin.display(description="Read as")
     def configuration(self, obj: BuyoutLink) -> str:
-        return describe_key(obj.spec_key) if obj.spec_key else f"— {obj.declined_reason}"
+        return describe_key(obj.spec_key) if obj.spec_key else f"- {obj.declined_reason}"
 
     @admin.display(description="mp.cz variant")
     def mp_variant(self, obj: BuyoutLink) -> str:
         match = self._match(obj)
         if match is None:
-            return "— no matching variant" if obj.spec_key else "—"
+            return "- no matching variant" if obj.spec_key else "-"
         url = reverse("admin:buyout_buyoutvariant_change", args=[match.variant.pk])
         suffix = f" (lowest of {match.candidates})" if match.candidates > 1 else ""
         return format_html('<a href="{}">{}</a>{}', url, match.variant.name, suffix)
@@ -183,7 +183,7 @@ class BuyoutLinkInline(TabularInline):
     def bids(self, obj: BuyoutLink) -> str:
         match = self._match(obj)
         if match is None:
-            return "—"
+            return "-"
         bids = " · ".join(f"{g} {czk(match.bid(g))}" for g in GRADE_ORDER if match.bid(g))
         return f"{bids} · resells B {czk(match.ask('B'))}" if match.ask("B") else bids
 
@@ -193,7 +193,7 @@ class BuyoutLinkInline(TabularInline):
         ad = obj.ad
         bid = match.bid("B") if match else None
         if not bid or not ad.price or ad.price_type != PriceType.EXACT:
-            return "—"
+            return "-"
         gap = ad.price - bid
         return f"{czk(abs(gap))} {'under' if gap < 0 else 'over'}" if gap else "exactly the bid"
 
