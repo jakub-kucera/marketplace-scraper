@@ -17,6 +17,22 @@ class BuyoutConfig(AppConfig):
         self._register_schedule()
         self._register_jobs()
         self._register_message_line()
+        self._register_floor()
+
+    @staticmethod
+    def _register_floor() -> None:
+        """The opt-in rule, and the digest section that reads it while it is in shadow mode.
+
+        `opt_in=True` keeps the rule out of `DEFAULT_RULE_NAMES`, as `price_model` and
+        `reference_price` are: it is inverted, so on by default it would mute every query.
+        """
+        from buyout.floor import digest_section
+        from buyout.rules import BuyoutFloorRule
+        from marketplace.digest.collect import register_digest_section
+        from marketplace.filters import register_rule
+
+        register_rule(BuyoutFloorRule(), opt_in=True)
+        register_digest_section(digest_section)
 
     @staticmethod
     def _register_message_line() -> None:
