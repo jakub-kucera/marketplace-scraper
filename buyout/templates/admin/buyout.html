@@ -1,0 +1,66 @@
+{% extends "admin/base_site.html" %}
+
+{% comment %}
+Context from `buyout.admin_page.buyout_view`. Colour classes are limited to ones market.html
+already uses: unfold ships a precompiled Tailwind build, so an unknown class renders as nothing.
+{% endcomment %}
+
+{% load i18n unfold %}
+
+{% block content %}
+<div class="flex flex-col gap-6">
+
+    <div class="grid grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-4">
+        {% component "unfold/components/card.html" with title="Daily index" title_icon="update" %}
+            <div class="flex flex-col gap-1">
+                <p class="font-semibold text-2xl text-important">{% if last_index %}{{ last_index|timesince }} ago{% else %}never{% endif %}</p>
+                <p class="text-subtle text-sm">{{ models_total }} models · {{ withdrawn }} no longer listed</p>
+            </div>
+        {% endcomponent %}
+
+        {% component "unfold/components/card.html" with title="Watched" title_icon="visibility" %}
+            <div class="flex flex-col gap-1">
+                <p class="font-semibold text-2xl text-important">{{ models_watched }}</p>
+                <p class="text-subtle text-sm">models priced per grade · {{ variants_priced }} variants with prices</p>
+                <p class="text-sm mt-2">{{ flagged }} flagged for a re-price now</p>
+            </div>
+        {% endcomponent %}
+
+        {% component "unfold/components/card.html" with title="Price changes, 7 days" title_icon="trending_down" %}
+            <div class="flex flex-col gap-1">
+                <p class="font-semibold text-2xl text-important">{{ changes_7d }}</p>
+                <p class="text-subtle text-sm">oldest watched price {% if oldest_price %}{{ oldest_price|timesince }} old{% else %}—{% endif %}</p>
+            </div>
+        {% endcomponent %}
+
+        {% component "unfold/components/card.html" with title="Missed by the index, 14 days" title_icon="rule" %}
+            <div class="flex flex-col gap-1">
+                <p class="font-semibold text-2xl {% if missed_14d %}text-orange-700 dark:text-orange-400{% else %}text-important{% endif %}">{{ missed_14d }}</p>
+                <p class="text-subtle text-sm">changes found only by the periodic re-price. Zero for two weeks means the index alone can be trusted.</p>
+            </div>
+        {% endcomponent %}
+    </div>
+
+    {% component "unfold/components/card.html" with title="Recent bid changes" description="Newest first. Highlighted rows are ones the daily index did not flag." title_icon="history" %}
+        {% if recent %}
+            <table class="w-full text-sm">
+                <tbody>
+                    {% for row in recent %}
+                        <tr class="border-b border-base-200 dark:border-base-800 last:border-0">
+                            <td class="py-2 pr-4">
+                                <a class="text-primary-600 dark:text-primary-500" href="{% url 'admin:buyout_buyoutvariant_change' row.variant.pk %}">{{ row.variant.name|truncatechars:56 }}</a>
+                            </td>
+                            <td class="py-2 pr-4 text-subtle">{{ row.grade }}</td>
+                            <td class="py-2 pr-4 text-right tabular-nums {% if row.missed %}text-orange-700 dark:text-orange-400{% else %}text-subtle{% endif %}">{{ row.old }} → {{ row.new }}</td>
+                            <td class="py-2 text-right text-subtle">{{ row.when|timesince }} ago</td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        {% else %}
+            <p class="text-subtle text-sm">No bid has changed since prices were first recorded.</p>
+        {% endif %}
+    {% endcomponent %}
+
+</div>
+{% endblock %}
