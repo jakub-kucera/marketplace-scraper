@@ -16,6 +16,16 @@ class BuyoutConfig(AppConfig):
         """
         self._register_schedule()
         self._register_jobs()
+        self._register_message_line()
+
+    @staticmethod
+    def _register_message_line() -> None:
+        """The bid under every notification about a device mp.cz buys. Read-only, and free
+        for an ad that is not a MacBook or an iPhone."""
+        from buyout.matching import bid_line
+        from marketplace.models import register_message_line
+
+        register_message_line(bid_line)
 
     @staticmethod
     def _register_schedule() -> None:

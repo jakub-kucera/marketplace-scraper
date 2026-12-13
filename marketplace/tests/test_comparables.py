@@ -201,8 +201,19 @@ def test_unscored_ad_message_is_unchanged(query, make_ad):
     assert ad.message.endswith(ad.seller_ad_counts().summary)
 
 
+@pytest.fixture
+def no_contributed_lines(monkeypatch):
+    """Lines other apps register (`register_message_line`) are not what these tests price.
+
+    They pin the cost of the score and comparables lines; an app that adds a line pins its
+    own cost (`buyout/tests/test_matching.py`), so these numbers do not move with what else
+    happens to be installed.
+    """
+    monkeypatch.setattr("marketplace.models.MESSAGE_LINES", [])
+
+
 @pytest.mark.django_db
-def test_unscored_message_costs_no_comparables_query(query, make_ad, django_assert_num_queries):
+def test_unscored_message_costs_no_comparables_query(query, make_ad, django_assert_num_queries, no_contributed_lines):
     """An ad no model claims pays **nothing** for the score line, not even the lookup.
 
     `current_price_score` resolves the claiming model first, which is regex over two strings
@@ -223,7 +234,7 @@ def test_unscored_message_costs_no_comparables_query(query, make_ad, django_asse
 
 
 @pytest.mark.django_db
-def test_a_claimed_but_unscored_ad_still_pays_one_lookup(query, make_ad, django_assert_num_queries):
+def test_a_claimed_but_unscored_ad_still_pays_one_lookup(query, make_ad, django_assert_num_queries, no_contributed_lines):
     """The other half of the above: skipping the query must depend on the claim, not on luck."""
     ad = make_ad(query, 2)
     ad.name = "MacBook Pro 14 2023 M3 Max 36GB 1TB"
@@ -234,7 +245,7 @@ def test_a_claimed_but_unscored_ad_still_pays_one_lookup(query, make_ad, django_
 
 
 @pytest.mark.django_db
-def test_scored_message_reuses_one_score_lookup(scored, django_assert_num_queries):
+def test_scored_message_reuses_one_score_lookup(scored, django_assert_num_queries, no_contributed_lines):
     """Both lines need the score; it must be read once, not twice."""
     subject = scored(61000)
     scored(65000)

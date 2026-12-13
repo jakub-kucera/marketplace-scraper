@@ -22,6 +22,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from buyout.const import BUYOUT_REPRICE_MAX_AGE_DAYS, BUYOUT_WATCHED, PROVIDER_MPCZ
+from buyout.matching import variant_spec_key
 from buyout.models import BuyoutModel, BuyoutQuote, BuyoutVariant, FlagReason, QuoteTrigger
 from buyout.providers.mpcz import GradeQuote, UnknownDevice
 
@@ -176,6 +177,7 @@ def price_model(client, model: BuyoutModel, *, now: datetime | None = None) -> P
         if variant is None:
             variant = BuyoutVariant(model=model, seo_name=item.seo_name, first_seen=now)
         variant.name, variant.attribute, variant.last_seen = item.name, item.attribute, now
+        variant.spec_key = variant_spec_key(item.name, model.device_type)
         quotes = _quotes_with_rediscovery(client, variant)
         variant.save()
         result.variants += 1

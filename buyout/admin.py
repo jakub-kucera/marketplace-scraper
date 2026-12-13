@@ -2,9 +2,14 @@
 
 `BuyoutQuote` has no changelist of its own - a quote means nothing without its variant, so
 the history is an inline on the variant, and the cross-catalogue view is the Buyout page.
+
+**The wiring onto `AdAdmin` happens here, not in `marketplace/admin.py`**, as `refprice` and
+`llm` do it: the dependency points inward.
 """
 from django.contrib import admin, messages
 from django.db.models import Prefetch
+from django.urls import reverse
+from django.utils.html import format_html
 from django_q.tasks import async_task
 from unfold.admin import ModelAdmin, TabularInline
 from unfold.decorators import action as unfold_action
@@ -12,7 +17,10 @@ from unfold.decorators import action as unfold_action
 from buyout.catalog import is_watched
 from buyout.formatting import czk
 from buyout.jobs import PRICE_BUYOUT_MODELS
-from buyout.models import BuyoutModel, BuyoutQuote, BuyoutVariant, FlagReason, Grade
+from buyout.matching import Match, best_match, describe_key, link_ad
+from buyout.models import BuyoutLink, BuyoutModel, BuyoutQuote, BuyoutVariant, FlagReason, Grade
+from marketplace.admin import AdAdmin
+from marketplace.models import PriceType
 
 GRADE_ORDER = [g.value for g in Grade]
 
@@ -137,3 +145,67 @@ class BuyoutVariantAdmin(ModelAdmin):
     def resale_b(self, obj: BuyoutVariant) -> str:
         quote = obj.current_quotes().get("B")
         return czk(quote.ask_czk) if quote else "—"
+
+
+class BuyoutLinkInline(TabularInline):
+    """What this ad is as a configuration, and what mp.cz bids for it today."""
+    model = BuyoutLink
+    fk_name = "ad"
+    extra = 0
+    max_num = 1
+    fields = ("configuration", "mp_variant", "bids", "versus_ask")
+    readonly_fields = fields
+    verbose_name_plural = "mp.cz buyout"
+
+    def has_add_permission(self, request, obj=None) -> bool:
+        return False
+
+    @staticmethod
+    def _match(obj: BuyoutLink) -> Match | None:
+        if not hasattr(obj, "_match_cache"):
+            obj._match_cache = best_match(obj.spec_key) if obj.spec_key else None  # type: ignore[attr-defined]
+        return obj._match_cache  # type: ignore[attr-defined]
+
+    @admin.display(description="Read as")
+    def configuration(self, obj: BuyoutLink) -> str:
+        return describe_key(obj.spec_key) if obj.spec_key else f"— {obj.declined_reason}"
+
+    @admin.display(description="mp.cz variant")
+    def mp_variant(self, obj: BuyoutLink) -> str:
+        match = self._match(obj)
+        if match is None:
+            return "— no matching variant" if obj.spec_key else "—"
+        url = reverse("admin:buyout_buyoutvariant_change", args=[match.variant.pk])
+        suffix = f" (lowest of {match.candidates})" if match.candidates > 1 else ""
+        return format_html('<a href="{}">{}</a>{}', url, match.variant.name, suffix)
+
+    @admin.display(description="Bids · their resale")
+    def bids(self, obj: BuyoutLink) -> str:
+        match = self._match(obj)
+        if match is None:
+            return "—"
+        bids = " · ".join(f"{g} {czk(match.bid(g))}" for g in GRADE_ORDER if match.bid(g))
+        return f"{bids} · resells B {czk(match.ask('B'))}" if match.ask("B") else bids
+
+    @admin.display(description="Asking vs B bid")
+    def versus_ask(self, obj: BuyoutLink) -> str:
+        match = self._match(obj)
+        ad = obj.ad
+        bid = match.bid("B") if match else None
+        if not bid or not ad.price or ad.price_type != PriceType.EXACT:
+            return "—"
+        gap = ad.price - bid
+        return f"{czk(abs(gap))} {'under' if gap < 0 else 'over'}" if gap else "exactly the bid"
+
+
+@admin.action(description="Match to mp.cz buyout")
+def match_to_buyout(modeladmin, request, queryset):
+    """Local and cheap - a parse and a lookup - so it runs in the request, unlike the
+    network-bound actions on this page, which queue."""
+    links = [link_ad(ad) for ad in queryset]
+    matched = sum(1 for link in links if link.spec_key)
+    messages.info(request, f"{len(links)} ad(s) read; {matched} are a comparable configuration.")
+
+
+AdAdmin.inlines = (*AdAdmin.inlines, BuyoutLinkInline)  # type: ignore[assignment]
+AdAdmin.actions = (*(AdAdmin.actions or ()), match_to_buyout)

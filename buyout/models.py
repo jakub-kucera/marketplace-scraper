@@ -73,6 +73,9 @@ class BuyoutVariant(models.Model):
     #: Any grade product id `qualities/` accepts. Cached so a refresh costs one request per
     #: variant instead of two; rediscovered when mp.cz answers that it no longer exists.
     price_seo_name = models.CharField(max_length=255, blank=True, default="")
+    #: The configuration as `buyout.matching` keys it, parsed from mp.cz's own variant name
+    #: with the same extractors that parse ads. Empty when they cannot read it.
+    spec_key = models.CharField(max_length=255, blank=True, default="", db_index=True)
     first_seen = models.DateTimeField(default=timezone.now)
     last_seen = models.DateTimeField(default=timezone.now)
 
@@ -115,3 +118,22 @@ class BuyoutQuote(models.Model):
 
     def __str__(self) -> str:
         return f"{self.variant} {self.grade}: {self.bid_czk}"
+
+
+class BuyoutLink(models.Model):
+    """What `buyout.matching` read out of one ad - a cache of the parse, not of the price.
+
+    Holds the ad's spec key only; the variant and its bids are looked up live through that
+    key, so a re-price is reflected immediately and nothing here goes stale on its own. Keyed
+    on `MATCHER_VERSION`, so a change to the matching code recomputes every link it reads -
+    the property `score_ad`'s artifact-version key lacks. A declined parse is stored too:
+    "looked, and it is not a comparable device" is different from "nothing looked".
+    """
+    ad = models.OneToOneField("bazos.Ad", on_delete=models.CASCADE, related_name="buyout_link")
+    spec_key = models.CharField(max_length=255, blank=True, default="")
+    declined_reason = models.CharField(max_length=64, blank=True, default="")
+    matcher_version = models.PositiveSmallIntegerField()
+    updated = models.DateTimeField(auto_now=True)
+
+    def __str__(self) -> str:
+        return self.spec_key or self.declined_reason
