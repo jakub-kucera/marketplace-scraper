@@ -254,3 +254,15 @@ def test_a_variant_mp_cz_stopped_listing_keeps_its_history():
     kept = BuyoutVariant.objects.get(seo_name="mba-8-256-m-1")
     assert gone.last_seen < kept.last_seen
     assert gone.current_quotes()   # history is not deleted
+
+
+@pytest.mark.django_db
+@override_settings(BUYOUT_WATCHED=WATCHED)
+def test_pricing_keys_each_variant_with_the_ad_extractors():
+    """Recomputed on every re-price, so a change to the key format reaches the catalogue
+    within a day instead of needing a migration."""
+    client = mpcz_with_a_macbook()
+    catalog.price_model(client, _indexed(client))
+
+    assert BuyoutVariant.objects.get(seo_name="mba-8-256-m-1").spec_key == "mac|air|m2_base|13|8|256"
+    assert BuyoutVariant.objects.get(seo_name="mba-16-512-m-2").spec_key == "mac|air|m2_base|13|16|512"

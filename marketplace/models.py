@@ -1,7 +1,8 @@
+import logging
 from copy import deepcopy
 from random import randint
 from dataclasses import dataclass
-from typing import List
+from typing import Callable, List
 from urllib.parse import urljoin, urlparse
 
 from django_extensions.db.models import TimeStampedModel
@@ -10,6 +11,8 @@ from django.db import models, transaction
 from django.urls import reverse
 
 from marketplace.const import BAZOS_BASE_URL, SBAZAR_BASE_URL, VINTED_BASE_URL
+
+logger = logging.getLogger(__name__)
 
 
 class Section(models.Model):  # type: ignore[django-manager-missing]
@@ -681,6 +684,18 @@ class AdSource(models.TextChoices):
     SELLER_SWEEP = "seller_sweep", "Pulled from a seller's inventory"
 
 
+#: Notification lines other apps contribute, appended after `Ad.message`'s own. Filled at
+#: `AppConfig.ready()` through `register_message_line` - the same seam as `register_rule` and
+#: `register_schedule` - so `marketplace` never imports the app that adds a line.
+MESSAGE_LINES: list[Callable[["Ad"], str]] = []
+
+
+def register_message_line(provider: Callable[["Ad"], str]) -> None:
+    """Append `provider(ad) -> str` to every notification; "" means "nothing to add"."""
+    if provider not in MESSAGE_LINES:
+        MESSAGE_LINES.append(provider)
+
+
 class Ad(TimeStampedModel):
     external_id = models.BigIntegerField(db_index=True)
     marketplace = models.CharField(max_length=20, choices=Marketplace.choices, default=Marketplace.BAZOS, db_index=True)
@@ -861,6 +876,17 @@ class Ad(TimeStampedModel):
         for line in (self.price_score_summary, self.comparables_summary):
             if line:
                 parts.append(line)
+        for provider in MESSAGE_LINES:
+            # An enrichment must not be able to stop a notification: a provider that raises
+            # is logged with its traceback and left out, and the message still goes.
+            try:
+                extra = provider(self)
+            except Exception:
+                logger.exception("Message line %s failed for ad %s; leaving it out",
+                                 getattr(provider, "__qualname__", provider), self.pk)
+                continue
+            if extra:
+                parts.append(extra)
         return '\n'.join(parts)
 
     @property

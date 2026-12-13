@@ -81,3 +81,30 @@ def test_reprice_now_flags_and_queues_but_does_not_price(staff_client, priced, m
     priced.refresh_from_db()
     assert (priced.needs_pricing, priced.flag_reason) == (True, FlagReason.MANUAL)
     assert queued == ["buyout.jobs.price_buyout_models"]
+
+
+@pytest.mark.django_db
+def test_the_ad_page_shows_the_bid_for_a_linked_ad(staff_client, catalog_variant, make_ad):
+    from buyout.matching import link_ad
+
+    catalog_variant("telefony", "Apple iPhone 15 Pro, 128GB", {"A": (10400, 14290), "B": (9200, 12690)})
+    ad = make_ad("iPhone 15 Pro 128GB", 8700)
+    link_ad(ad)
+
+    body = staff_client.get(reverse("admin:bazos_ad_change", args=[ad.pk])).content.decode()
+
+    assert "iPhone 15 Pro 128GB" in body
+    assert "B 9 200 Kč" in body and "500 Kč under" in body
+
+
+@pytest.mark.django_db
+def test_the_match_action_links_the_selected_ads(staff_client, make_ad):
+    from buyout.models import BuyoutLink
+
+    ads = [make_ad("iPhone 15 Pro 128GB", 8700), make_ad("Kolo Author 29", 5000)]
+    staff_client.post(reverse("admin:bazos_ad_changelist"),
+                      {"action": "match_to_buyout", "_selected_action": [a.pk for a in ads]})
+
+    links = {link.ad_id: link for link in BuyoutLink.objects.all()}
+    assert links[ads[0].pk].spec_key == "iphone|15|pro|128"
+    assert links[ads[1].pk].declined_reason
