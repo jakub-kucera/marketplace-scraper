@@ -44,3 +44,19 @@ MPCZ_PAUSE_SECONDS: Final[float] = 0.35
 #: watches). On phones grade D is a real bid (3,200 Kč for an iPhone 15 Pro, measured
 #: 2026-12-13), so the cut is on the amount, not on the grade letter.
 PLACEHOLDER_BID_MAX_CZK: Final[int] = 10
+
+#: Which grade's bid the floor compares against. B ("used, light wear") is what a typical
+#: private listing is; A would assume every unit is mint, C that every unit is worn.
+BUYOUT_FLOOR_GRADE: Final[str] = "B"
+
+#: How far under the bid an ask must be to count. Measured on title-only matches
+#: 2026-12-09, the median gap below the B bid was ~600 Kč (iPhone) and ~810 Kč (MacBook) -
+#: less than one regrade or one battery deduction costs. 1 000 keeps roughly the upper
+#: quartile; the shadow-mode readout is what should move it.
+BUYOUT_FLOOR_MARGIN_CZK: Final[int] = 1000
+
+#: On by default, exactly as `PRICE_MODEL_SHADOW_MODE` ships: the rule links ads and the
+#: daily digest reports what it would have let through, but it never decides. Turning it
+#: off makes the rule reject everything on a query that names it unless the ask is under
+#: the floor.
+BUYOUT_FLOOR_SHADOW_MODE: Final[bool] = True

@@ -132,6 +132,10 @@ def render(data, *, charts=True):
             "description": _flags_description(data.flags),
         })
 
+    # Last, so `_fit` trims these first when the message is too long.
+    for section in data.contributed:
+        embeds.append({"title": section.title, "color": AMBER, "description": "\n".join(section.lines)})
+
     return _fit(embeds)
 
 

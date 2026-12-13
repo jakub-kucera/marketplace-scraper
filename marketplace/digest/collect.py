@@ -12,8 +12,10 @@ Two clocks here, deliberately not reconciled — say so before someone "fixes" o
 The footer states the window, because with `catch_up: False` a slot missed while the Pi was
 down fires once on return — the digest can arrive at 16:40 and must not imply otherwise.
 """
+import logging
 from dataclasses import dataclass, field
 from datetime import timedelta
+from typing import Callable
 
 from django.db.models import Count, Q
 from django.db.models.functions import TruncDate
@@ -21,6 +23,8 @@ from django.utils import timezone
 
 from marketplace.charts import CHART_DAYS, series
 from marketplace.health import Anomaly, anomalies
+
+logger = logging.getLogger(__name__)
 
 #: Drops steeper than this are relists, typos or bait, not bargains. Measured 2026-09-20:
 #: a 60% gate removes ~1 of 288 daily drops — but the list is the *top* 8 by percentage,
@@ -56,6 +60,47 @@ class Flag:
 
 
 @dataclass(frozen=True)
+class DigestSection:
+    """A section another app contributes: a title and its lines, rendered after the built-in
+    ones. No lines means no section."""
+
+    title: str
+    lines: list[str]
+
+
+#: Collectors other apps register at `AppConfig.ready()` through `register_digest_section` -
+#: the same seam as `register_rule` and `register_message_line` - so `marketplace` never
+#: imports them. Each is called as `collector(since=..., now=...)` with the digest's rolling
+#: 24 h window and returns a `DigestSection` or None.
+SECTION_COLLECTORS: list[Callable[..., "DigestSection | None"]] = []
+
+
+def register_digest_section(collector: Callable[..., "DigestSection | None"]) -> None:
+    if collector not in SECTION_COLLECTORS:
+        SECTION_COLLECTORS.append(collector)
+
+
+def _contributed(since, now) -> list[DigestSection]:
+    """Every contributed section with something to say.
+
+    A collector that raises is logged and left out rather than failing the job: the
+    built-in sections are a correct digest on their own, and one app's defect must not
+    cost the whole channel its morning summary.
+    """
+    sections = []
+    for collector in SECTION_COLLECTORS:
+        try:
+            section = collector(since=since, now=now)
+        except Exception:
+            logger.exception("Digest section %s failed; leaving it out",
+                             getattr(collector, "__qualname__", collector))
+            continue
+        if section is not None and section.lines:
+            sections.append(section)
+    return sections
+
+
+@dataclass(frozen=True)
 class DigestData:
     """Everything the renderer needs, and nothing that needs a database."""
 
@@ -81,6 +126,7 @@ class DigestData:
     drops: list = field(default_factory=list)
     flags: list = field(default_factory=list)
     anomalies: list = field(default_factory=list)
+    contributed: list = field(default_factory=list)
 
 
 def _plausible_drops(since):
@@ -218,7 +264,8 @@ def collect(now=None):
         drops=_plausible_drops(since),
         flags=_flags(since),
         anomalies=anomalies(now, today, markets=markets, archive=archive),
+        contributed=_contributed(since, now),
     )
 
 
-__all__ = ["DigestData", "Drop", "Flag", "Anomaly", "collect"]
+__all__ = ["DigestData", "DigestSection", "Drop", "Flag", "Anomaly", "collect", "register_digest_section"]
