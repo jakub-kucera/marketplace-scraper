@@ -1,0 +1,44 @@
+from datetime import time
+
+from django.apps import AppConfig
+
+
+class BuyoutConfig(AppConfig):
+    default_auto_field = "django.db.models.BigAutoField"
+    name = "buyout"
+    verbose_name = "Buyout prices"
+
+    def ready(self) -> None:
+        """Everything this app adds to the pipeline is registered from here.
+
+        The dependency points inward, as with `refprice` and `llm`: `marketplace` never
+        imports `buyout`, so deleting this app breaks nothing there.
+        """
+        self._register_schedule()
+        self._register_jobs()
+
+    @staticmethod
+    def _register_schedule() -> None:
+        """Daily at 07:00, so the morning's notifications compare against today's bids.
+
+        One run is ~68 requests and under a minute; it flags what moved and queues the
+        chunked re-price itself. Cadence is editable in the admin afterwards - tighten it
+        around a launch week if bids start moving intraday.
+        """
+        from django_q.models import Schedule
+
+        from buyout.jobs import REFRESH_BUYOUT_INDEX
+        from marketplace.jobs import ScheduleSpec, register_schedule
+
+        register_schedule(
+            "refresh-buyout-index",
+            ScheduleSpec(REFRESH_BUYOUT_INDEX, Schedule.DAILY, at=time(7, 0)),
+        )
+
+    @staticmethod
+    def _register_jobs() -> None:
+        from buyout.jobs import PRICE_BUYOUT_MODELS, REFRESH_BUYOUT_INDEX
+        from marketplace.jobs import JobSpec, register_job
+
+        register_job(JobSpec(REFRESH_BUYOUT_INDEX, "Refresh mp.cz buyout index"))
+        register_job(JobSpec(PRICE_BUYOUT_MODELS, "Price flagged mp.cz buyout models"))
