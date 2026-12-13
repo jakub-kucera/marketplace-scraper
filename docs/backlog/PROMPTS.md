@@ -1,7 +1,7 @@
 ---
 title: Ready-to-Run Prompts
 status: active
-updated: 2026-09-18
+updated: 2026-12-13
 verified: 2026-09-18
 ---
 
@@ -846,6 +846,62 @@ substance (see `docs/archive/shipped/AD_DELIVERY_SPLIT.md` §7's note on why `00
 ```
 
 ---
+
+### P30 - Buyout price-list watcher
+
+> **Source**: [`MPCZ.md`](../research/marketplaces/MPCZ.md) §1-§2 and the `buyout` app. mp.cz's
+> price list is internally inconsistent in ways one crawl already surfaced (Xbox Series S 512 GB
+> bid above the 1 TB; Series X All Digital bid at half the disc model; a Pixel 11 Pro XL 512 GB
+> selling below the 256 GB). The data to see these daily is already stored.
+
+```
+In `buyout/`, add a weekly job (registered via `register_schedule` from `BuyoutConfig.ready()`)
+that finds, among the stored current quotes:
+
+1. Within one BuyoutModel, a variant with strictly more storage/RAM bid below a lesser one
+   (same grade). Parse the spec from the variant attribute, not the name.
+2. A bid that moved more than N% (setting, default 10) since its previous quote.
+3. Optionally, read the `products-chatbot` feed (280 MB - stream with iterparse + clear,
+   never load whole) for the per-product buyout bonus, and store it on a new table.
+
+Post findings to the `for_logging` Discord channels and show them on the Buyout admin page.
+Tests: inversion detection on hand-built quotes, the threshold boundary, an empty week posting
+nothing.
+```
+
+### P31 - "What is my device worth?": a sell-side appraisal
+
+> **Source**: the `buyout` app. Answers the question an owner has, not a buyer: sell to a dealer
+> or on a marketplace? Private first; a public version is a separate decision (the dealer's
+> catalogue has its own database right, and only aggregates of the archive may be shown).
+
+```
+Add `manage.py appraise_device` and an admin page in `buyout/`: pick a BuyoutVariant (or type a
+title, parsed with `buyout.matching.ad_spec`), then show side by side:
+
+- mp.cz's current bid per grade and its resale price for that grade;
+- for the same spec key, the archive's view: number of listings in the last 60 days, median
+  and p25/p75 asking price, and median days to `removed_at` (state plainly that removal is not
+  a sale - see CLAUDE.md, delisting).
+
+Aggregates only; never list individual ads on this page. Tests: a spec with no archive rows,
+the percentile arithmetic on varied prices, and the removal-time median ignoring censored rows.
+```
+
+### P32 - More than one buyer
+
+> **Source**: the `buyout` app's `provider` column, deliberately there from day one. The best bid
+> across dealers, not one dealer's, is the real floor. **No second buyer has been measured** -
+> candidates: Cashtec (mp.cz itself embeds it as an alternative buyout), Alza, iStyle, Datart.
+
+```
+1. Measure first: for each candidate, find whether bids are published per configuration and
+   grade, how they are fetched, and what refusing looks like. Write it up in
+   docs/research/marketplaces/ before writing code.
+2. Only then: a `BuyoutProvider` Protocol + registry in `buyout/providers/` (the repo's existing
+   Protocol-plus-registry pattern), with mp.cz as the first implementation, and `best_match`
+   taking the highest bid across providers for a spec key.
+```
 
 ## Order recommendation
 
