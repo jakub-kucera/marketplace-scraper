@@ -29,7 +29,7 @@ already uses: unfold ships a precompiled Tailwind build, so an unknown class ren
         {% component "unfold/components/card.html" with title="Price changes, 7 days" title_icon="trending_down" %}
             <div class="flex flex-col gap-1">
                 <p class="font-semibold text-2xl text-important">{{ changes_7d }}</p>
-                <p class="text-subtle text-sm">oldest watched price {% if oldest_price %}{{ oldest_price|timesince }} old{% else %}—{% endif %}</p>
+                <p class="text-subtle text-sm">oldest watched price {% if oldest_price %}{{ oldest_price|timesince }} old{% else %}-{% endif %}</p>
             </div>
         {% endcomponent %}
 

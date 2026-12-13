@@ -6,5 +6,5 @@ def czk(amount: int | None) -> str:
     `12k vs 13k` would hide exactly that.
     """
     if amount is None:
-        return "—"
+        return "-"
     return f"{amount:,} Kč".replace(",", " ")
