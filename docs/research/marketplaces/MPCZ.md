@@ -1,11 +1,11 @@
 ---
-title: mp.cz — the buyout catalogue API, measured
+title: mp.cz - the buyout catalogue API, measured
 status: reference
 updated: 2026-12-13
 verified: 2026-12-13
 ---
 
-# mp.cz — the buyout catalogue API, measured
+# mp.cz - the buyout catalogue API, measured
 
 > Probed 2026-12-08 → 12-13 from a residential connection (laptop, not the Pi). Roughly
 > 1,900 requests for one full crawl of a watched subset, plus a few hundred for the probes
