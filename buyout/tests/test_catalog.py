@@ -242,7 +242,11 @@ def test_a_stale_product_id_is_rediscovered_once():
 
 @pytest.mark.django_db
 @override_settings(BUYOUT_WATCHED=WATCHED)
-def test_a_variant_mp_cz_stopped_listing_keeps_its_history():
+def test_a_variant_mp_cz_stopped_listing_stops_being_a_bid_but_keeps_its_history():
+    """Dropped from attr-choices means mp.cz no longer buys that configuration - today, not
+    after STALE_AFTER runs out. Its real-bid rows stay as history."""
+    from buyout.matching import best_match
+
     client = mpcz_with_a_macbook()
     model = _indexed(client)
     catalog.price_model(client, model)
@@ -253,7 +257,10 @@ def test_a_variant_mp_cz_stopped_listing_keeps_its_history():
     gone = BuyoutVariant.objects.get(seo_name="mba-16-512-m-2")
     kept = BuyoutVariant.objects.get(seo_name="mba-8-256-m-1")
     assert gone.last_seen < kept.last_seen
-    assert gone.current_quotes()   # history is not deleted
+    assert gone.current_quotes() == {}
+    assert gone.quotes.filter(bid_czk__isnull=False).count() == 2   # history is not deleted
+    assert best_match("mac|air|m2_base|13|16|512") is None
+    assert kept.current_quotes()
 
 
 @pytest.mark.django_db

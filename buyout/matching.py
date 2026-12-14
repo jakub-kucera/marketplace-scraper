@@ -37,8 +37,17 @@ INCOMPLETE = "specs incomplete"
 NOT_A_PLAIN_SALE = "damaged, locked or not a plain sale"
 
 #: Variants mp.cz has not listed for this long no longer stand behind a bid. The watched
-#: set is re-priced at least weekly, so two weeks is a missed refresh plus margin.
+#: set is re-priced at least weekly, so two weeks is a missed refresh plus margin. A variant
+#: that drops out of a re-price is closed the same day by "no longer offered" rows; this is
+#: only the backstop for one that is never re-priced at all.
 STALE_AFTER = timedelta(days=14)
+
+#: A model the daily index has not listed for this long no longer stands behind any bid.
+#: Unlike a variant's `last_seen` (refreshed only when the model is re-priced, which may be
+#: weekly), a model's is refreshed by every daily index, so a short window is safe. If the
+#: index itself is broken for that long, every bid disappears and every reader goes
+#: neutral - the right direction to fail in.
+MODEL_GONE_AFTER = timedelta(days=3)
 
 WILDCARD = "*"
 MAC_SCREENS = ("13", "14", "15", "16")
@@ -148,8 +157,10 @@ def best_match(key: str) -> Match | None:
     """
     if not key:
         return None
+    now = timezone.now()
     variants = list(
-        BuyoutVariant.objects.filter(spec_key__in=_expand(key), last_seen__gte=timezone.now() - STALE_AFTER)
+        BuyoutVariant.objects.filter(spec_key__in=_expand(key), last_seen__gte=now - STALE_AFTER,
+                                     model__last_seen__gte=now - MODEL_GONE_AFTER)
         .prefetch_related(Prefetch("quotes", queryset=BuyoutQuote.objects.order_by("-observed_at", "-pk")))
     )
     priced = [(v, v.current_quotes()) for v in variants]
