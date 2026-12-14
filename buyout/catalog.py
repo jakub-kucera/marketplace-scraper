@@ -181,9 +181,13 @@ def price_model(client, model: BuyoutModel, *, now: datetime | None = None) -> P
         quotes = _quotes_with_rediscovery(client, variant)
         variant.save()
         result.variants += 1
-        if quotes is None:
-            continue
-        rows = _changed_rows(variant, quotes, trigger, now)
+        # None means mp.cz itself answered that it cannot price this (no colour product, or
+        # a 422 even after rediscovery) - a network failure raises instead. Pricing it as an
+        # empty answer writes "no longer offered" rows for every grade it had, so its last
+        # real bids stop being current and every reader falls back to neutral rather than
+        # comparing asks against a bid mp.cz no longer makes. `last_seen` still advances:
+        # the variant IS still listed, which is what that column means.
+        rows = _changed_rows(variant, quotes or [], trigger, now)
         result.written += len(rows)
         result.missed_by_index += sum(1 for r in rows if r.trigger == QuoteTrigger.AGE)
         new_rows.extend(rows)

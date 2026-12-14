@@ -266,3 +266,25 @@ def test_pricing_keys_each_variant_with_the_ad_extractors():
 
     assert BuyoutVariant.objects.get(seo_name="mba-8-256-m-1").spec_key == "mac|air|m2_base|13|8|256"
     assert BuyoutVariant.objects.get(seo_name="mba-16-512-m-2").spec_key == "mac|air|m2_base|13|16|512"
+
+
+@pytest.mark.django_db
+@override_settings(BUYOUT_WATCHED=WATCHED)
+def test_a_listed_variant_mp_cz_can_no_longer_price_stops_being_a_bid():
+    """Still listed in attr-choices, but no colour product and a 422 on the old id: its last
+    real bids must not stay "current", or every reader compares asks against a bid mp.cz no
+    longer offers - a confident wrong number instead of a neutral PASS."""
+    from buyout.matching import best_match
+
+    client = mpcz_with_a_macbook()
+    model = _indexed(client)
+    catalog.price_model(client, model)
+    del client.prices["mba-8-256-p-1"]
+    client.products["mba-8-256-m-1"] = None
+
+    catalog.price_model(client, model)
+
+    variant = BuyoutVariant.objects.get(seo_name="mba-8-256-m-1")
+    assert variant.current_quotes() == {}
+    assert {q.bid_czk for q in variant.latest_quotes().values()} == {None}
+    assert best_match("mac|air|m2_base|13|8|256") is None
