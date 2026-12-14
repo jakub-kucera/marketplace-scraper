@@ -94,6 +94,17 @@ def test_a_variant_mp_cz_stopped_listing_is_not_a_bid(catalog_variant):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("model_days,matches", [(0, True), (2, True), (4, False)])
+def test_a_model_gone_from_the_daily_index_is_not_a_bid(catalog_variant, model_days, matches):
+    """A model mp.cz stopped listing is never re-priced, so its variants' own `last_seen`
+    would keep it alive for STALE_AFTER. The model's `last_seen` is refreshed by every daily
+    index, so a few days without it means mp.cz no longer buys it - or the index itself is
+    broken, in which case going neutral is the safe direction."""
+    catalog_variant("notebooky", MBA_2022, {"B": (13300, 16590)}, model_stale_days=model_days)
+    assert (matching.best_match("mac|air|m2_base|13|8|256") is not None) is matches
+
+
+@pytest.mark.django_db
 def test_no_variant_means_no_match(catalog_variant):
     catalog_variant("notebooky", MBA_2022, {"B": (13300, 16590)})
     assert matching.best_match("mac|pro|m3_max|16|36|1024") is None

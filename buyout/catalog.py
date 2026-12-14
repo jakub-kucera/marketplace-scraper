@@ -192,6 +192,19 @@ def price_model(client, model: BuyoutModel, *, now: datetime | None = None) -> P
         result.missed_by_index += sum(1 for r in rows if r.trigger == QuoteTrigger.AGE)
         new_rows.extend(rows)
 
+    # A variant missing from attr-choices is a configuration mp.cz no longer buys - as of
+    # today, not after `matching.STALE_AFTER` runs out. Its grades get "no longer offered"
+    # rows; the real-bid rows before them stay as history, and `last_seen` is left alone,
+    # because it is not listed.
+    listed_seos = {item.seo_name for item in listed}
+    for seo, variant in known.items():
+        if seo in listed_seos:
+            continue
+        rows = _changed_rows(variant, [], trigger, now)
+        result.written += len(rows)
+        result.missed_by_index += sum(1 for r in rows if r.trigger == QuoteTrigger.AGE)
+        new_rows.extend(rows)
+
     with transaction.atomic():
         BuyoutQuote.objects.bulk_create(new_rows)
         model.needs_pricing, model.flag_reason, model.priced_at = False, "", now

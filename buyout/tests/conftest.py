@@ -14,13 +14,16 @@ def catalog_variant(db):
     """`catalog_variant("notebooky", 'Apple MacBook Air 13" 2022, M2 8-Core 8GB/256GB', {"B": (13300, 16590)})`"""
     counter = {"n": 0}
 
-    def _make(device_type, name, grades, *, stale_days=0):
+    def _make(device_type, name, grades, *, stale_days=0, model_stale_days=None):
+        """`stale_days` ages both the variant and its model; `model_stale_days` ages only the
+        model, as when mp.cz drops a whole model from the index after its last re-price."""
         counter["n"] += 1
         n = counter["n"]
         seen = timezone.now() - timedelta(days=stale_days)
+        model_seen = seen if model_stale_days is None else timezone.now() - timedelta(days=model_stale_days)
         model, _ = BuyoutModel.objects.get_or_create(
             provider=PROVIDER_MPCZ, seo_name=f"model-{device_type}-{n}-mm-{n}",
-            defaults={"device_type": device_type, "manufacturer": "apple", "name": name, "last_seen": seen},
+            defaults={"device_type": device_type, "manufacturer": "apple", "name": name, "last_seen": model_seen},
         )
         variant = BuyoutVariant.objects.create(
             model=model, seo_name=f"variant-{n}-m-{n}", name=name, price_seo_name=f"variant-{n}-p-{n}",
