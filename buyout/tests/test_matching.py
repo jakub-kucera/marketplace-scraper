@@ -220,3 +220,14 @@ def test_keys_read_back_as_a_configuration(key, label):
 def test_the_installed_app_adds_its_line_to_every_matching_notification(make_ad, catalog_variant):
     catalog_variant("telefony", IP15P, {"B": (9200, 12690)})
     assert make_ad("iPhone 15 Pro 128GB", 8700).message.endswith("asking 500 Kč under the B bid")
+
+
+@pytest.mark.django_db
+def test_a_vinted_notification_gets_the_bids_but_no_asking_comparison(make_ad, catalog_variant):
+    """The bid is still worth knowing; a gap against a converted, often cross-border Vinted
+    price is not a comparison anyone should act on."""
+    catalog_variant("telefony", IP15P, {"A": (10400, 14290), "B": (9200, 12690)})
+
+    line = matching.bid_line(make_ad("iPhone 15 Pro 128GB", 1665, marketplace="vinted"))
+
+    assert line == "mp.cz buyout: B 9 200 Kč / A 10 400 Kč · resells B 12 690 Kč"
