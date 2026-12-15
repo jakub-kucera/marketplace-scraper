@@ -60,3 +60,10 @@ BUYOUT_FLOOR_MARGIN_CZK: Final[int] = 1000
 #: off makes the rule reject everything on a query that names it unless the ask is under
 #: the floor.
 BUYOUT_FLOOR_SHADOW_MODE: Final[bool] = True
+
+#: Whose asking prices the floor compares against a bid. Vinted is left out on measurement:
+#: on production 2026-12-15, 11 of the 12 widest "under the bid" gaps were Vinted listings -
+#: cross-border ("Poland only"), priced through a currency conversion, scam-level asks, and
+#: damage written in languages the Czech extractors do not read. The same reason keeps
+#: Vinted out of the Market page's price-drop panel.
+BUYOUT_FLOOR_MARKETPLACES: Final[tuple[str, ...]] = ("bazos", "bazos_api", "sbazar")

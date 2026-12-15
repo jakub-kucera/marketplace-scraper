@@ -19,9 +19,11 @@ which is what makes it safe inside `run_filter` and `run_sender`.
 from dataclasses import dataclass, field
 from datetime import timedelta
 
+from django.conf import settings
 from django.db.models import Prefetch
 from django.utils import timezone
 
+from buyout.const import BUYOUT_FLOOR_MARKETPLACES
 from buyout.formatting import czk
 from buyout.models import BuyoutLink, BuyoutQuote, BuyoutVariant
 from marketplace.models import PriceType
@@ -171,6 +173,16 @@ def best_match(key: str) -> Match | None:
     return Match(variant, len(priced), quotes)
 
 
+def asks_are_comparable(ad) -> bool:
+    """Whether this ad's asking price may be set against a bid (`BUYOUT_FLOOR_MARKETPLACES`).
+
+    Matching still covers every marketplace - what a configuration is worth does not depend
+    on where it is listed - but a gap is only meaningful against an ask that is a real,
+    local, plain CZK price.
+    """
+    return ad.marketplace in getattr(settings, "BUYOUT_FLOOR_MARKETPLACES", BUYOUT_FLOOR_MARKETPLACES)
+
+
 def link_ad(ad) -> BuyoutLink:
     """The stored parse for `ad`, computed now if missing or made by an older matcher."""
     existing = BuyoutLink.objects.filter(ad=ad).first()
@@ -205,7 +217,7 @@ def bid_line(ad) -> str:
     if match.ask("B"):
         line += f" · resells B {czk(match.ask('B'))}"
     reference_grade, reference = bids[0]
-    if ad.price and ad.price_type == PriceType.EXACT:
+    if ad.price and ad.price_type == PriceType.EXACT and asks_are_comparable(ad):
         gap = ad.price - reference
         if gap < 0:
             line += f" · asking {czk(-gap)} under the {reference_grade} bid"

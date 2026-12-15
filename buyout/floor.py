@@ -18,7 +18,8 @@ from django.conf import settings
 
 from buyout.const import BUYOUT_FLOOR_GRADE, BUYOUT_FLOOR_MARGIN_CZK
 from buyout.formatting import czk
-from buyout.matching import Match, ad_spec, best_match, describe_key, link_ad
+from buyout.const import BUYOUT_FLOOR_MARKETPLACES
+from buyout.matching import Match, ad_spec, asks_are_comparable, best_match, describe_key, link_ad
 from marketplace.models import Ad, AdDelivery, AdStatus, PriceType
 
 MAX_DIGEST_ROWS = 5
@@ -54,7 +55,7 @@ def check_floor(ad: Ad, *, persist: bool = True) -> FloorCheck | None:
     `persist` stores the ad's parse as a `BuyoutLink` (which is what puts the bid on the Ad
     page); the report passes False so a readout never writes.
     """
-    if not ad.price or ad.price <= 0 or ad.price_type != PriceType.EXACT:
+    if not ad.price or ad.price <= 0 or ad.price_type != PriceType.EXACT or not asks_are_comparable(ad):
         return None
     if persist:
         key = link_ad(ad).spec_key
@@ -75,7 +76,10 @@ def check_floor(ad: Ad, *, persist: bool = True) -> FloorCheck | None:
 
 def checks_since(since: datetime, *, until: datetime | None = None, persist: bool = True) -> list[FloorCheck]:
     """Every comparable ad created in the window, compared, whether under or not."""
-    ads = Ad.objects.filter(created__gte=since, price__gt=0, price_type=PriceType.EXACT)
+    ads = Ad.objects.filter(
+        created__gte=since, price__gt=0, price_type=PriceType.EXACT,
+        marketplace__in=getattr(settings, "BUYOUT_FLOOR_MARKETPLACES", BUYOUT_FLOOR_MARKETPLACES),
+    )
     if until is not None:
         ads = ads.filter(created__lte=until)
     checks = []

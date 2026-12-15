@@ -211,3 +211,47 @@ def test_the_report_lists_every_under_the_bid_ad_and_the_margin_spread(iphone_bi
     assert "2 000 Kč" in text and "iPhone 14 128GB" in text
     assert "under by ≥0 Kč: 2" in text and "under by ≥2 000 Kč: 1" in text
     assert not BuyoutLink.objects.exists()   # a readout, not a writer
+
+
+# ---------------------------------------------------------------------------
+# which marketplaces the floor reads
+# ---------------------------------------------------------------------------
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("marketplace,compared", [
+    ("bazos", True), ("bazos_api", True), ("sbazar", True),
+    # Measured on production 2026-12-15: 11 of the 12 widest "under the bid" gaps were Vinted
+    # listings - cross-border, priced through a currency conversion, scam-level asks, and
+    # damage written in languages the extractors do not read.
+    ("vinted", False),
+])
+def test_the_floor_only_reads_czech_marketplaces(iphone_bids, make_ad, marketplace, compared):
+    ad = make_ad("iPhone 15 Pro 128GB", 7000, marketplace=marketplace)
+    assert (floor.check_floor(ad) is not None) is compared
+
+
+@pytest.mark.django_db
+@override_settings(BUYOUT_FLOOR_MARKETPLACES=("bazos",))
+def test_the_marketplaces_come_from_settings(iphone_bids, make_ad):
+    assert floor.check_floor(make_ad("iPhone 15 Pro 128GB", 7000, marketplace="sbazar")) is None
+
+
+@pytest.mark.django_db
+@override_settings(BUYOUT_FLOOR_SHADOW_MODE=False)
+def test_live_the_rule_is_neutral_on_a_vinted_ad(iphone_bids, make_ad, query):
+    delivery = deliver(make_ad("iPhone 15 Pro 128GB", 9900, marketplace="vinted"), query)
+    assert BuyoutFloorRule().apply(delivery) == (FilterResult.PASS, None)
+
+
+@pytest.mark.django_db
+def test_the_digest_section_and_report_leave_vinted_out(iphone_bids, make_ad):
+    make_ad("iPhone 14 128GB", 1500, marketplace="vinted")
+    bazos = make_ad("iPhone 14 128GB", 4000)
+    now = timezone.now()
+
+    section = floor.digest_section(since=now - timedelta(hours=24), now=now)
+    out = StringIO()
+    call_command("buyout_floor_report", "--days", "1", stdout=out)
+
+    assert section.title.endswith("1 in 24 h") and bazos.url in section.lines[0]
+    assert "vinted" not in out.getvalue().lower() and "1 ad(s) at least" in out.getvalue()
