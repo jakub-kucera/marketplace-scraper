@@ -444,11 +444,10 @@ if should_report_to_sentry(SENTRY_DSN, sys.argv, RUNNING_TESTS):
 # Broker is the ORM, so the infrastructure is still just Postgres and Tor. No Redis.
 Q_CLUSTER = {
     "name": "marketplace",
-    # ⚠️ ONE worker, and this is not a tuning choice. JOB_QUEUE.md §2: the shared
-    # `requests.Session` and its Tor circuit are not safe for concurrent callers — two jobs
-    # touching Bazos at once would race on circuit rotation. §2 offers exactly this as the
-    # alternative to building a lock: "simply constraining them to a single-concurrency
-    # worker". Raising this REQUIRES the `requires_bazos_session` lock design first.
+    # ONE worker, on purpose. Not because of a shared session: every job builds its own Tor
+    # credential (marketplace/jobs.py). It keeps the two chunked jobs that write without a
+    # lock from overlapping: the delisting sweep (PriceChange) and the buyout re-price
+    # (BuyoutQuote). Raising this means guarding both first.
     "workers": 1,
     # Restart the worker process every N tasks; cheap insurance against a slow leak on a Pi
     # that is expected to stay up for months.
