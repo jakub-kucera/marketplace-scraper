@@ -83,7 +83,10 @@ class ScrapeRunner:
 
     def _run_pass(self) -> None:
         Query.objects.filter(randomly_generated=True).update(enabled=False)
-        queries = Query.objects.filter(enabled=True).order_by('?')
+        # A marketplace the async runner owns is its business: running it here too would scrape it twice.
+        queries = Query.objects.filter(enabled=True).exclude(
+            marketplace__in=settings.ASYNC_SCRAPER_SITES
+        ).order_by('?')
         self._ensure_filter_centres(queries)
 
         start = datetime.now(timezone.utc)

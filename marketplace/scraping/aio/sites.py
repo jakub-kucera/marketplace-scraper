@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
 import httpx
+from django.conf import settings
+from django.core.management.base import CommandError
 
 from marketplace.const import (
     API_PAGE_SIZE,
@@ -324,6 +326,24 @@ _SITES: dict[str, Callable[[], Site]] = {
     BazosApiSite.marketplace: BazosApiSite,
     SbazarSite.marketplace: SbazarSite,
 }
+
+
+def validate_async_sites(names: Iterable[str]) -> frozenset[str]:
+    """The names if the async runner can take every one, else a `CommandError` naming the ones it cannot.
+
+    Called by `run_scraper` and `run_scraper_async` before either does anything, so that neither runs
+    on a configuration the other would refuse. It is a command error and not a settings error because
+    every process reads the same `.env`: raising at import would stop the filter, the sender, the
+    server and the job cluster as well, and notifications with them.
+    """
+    given = frozenset(names)
+    unknown = sorted(given - settings.ASYNC_SCRAPER_SITE_CHOICES)
+    if unknown:
+        raise CommandError(
+            f"ASYNC_SCRAPER_SITES (or --sites) names {unknown}, which the async runner cannot take; "
+            f"it can take {sorted(settings.ASYNC_SCRAPER_SITE_CHOICES)} (Vinted has no async adapter)"
+        )
+    return given
 
 
 def site_for(marketplace: str) -> Site:
