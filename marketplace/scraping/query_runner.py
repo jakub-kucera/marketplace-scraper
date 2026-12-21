@@ -6,22 +6,24 @@ from django.db import DatabaseError
 
 from marketplace.const import MAX_NEW_ADS_NOTIFIED_PER_PASS, NEW_PRODUCT_LOAD_MAX
 from marketplace.geo import ensure_postal_code, parse_postal_code
-from marketplace.models import Ad, AdDelivery, AdStatus, Marketplace, PriceChange, Query
+from marketplace.models import Ad, AdDelivery, AdStatus, Marketplace, Query
 from marketplace.scraping.bazos.bazos_api_scraper import BazosApiScraper
 from marketplace.scraping.bazos.bazos_scraper import BazosScraper
 from marketplace.scraping.marketplace import MarketplaceScraper
 from marketplace.scraping.sbazar.sbazar_scraper import SbazarScraper
 from marketplace.scraping.vinted.vinted_scraper import VintedScraper
+from marketplace.scraping.walk import (
+    FLOOD_SUPPRESSED_REASON as FLOOD_SUPPRESSED_REASON,  # re-exported: it moved to walk.py
+    ExistingWalkRule,
+    FirstRunRule,
+    create_delivery,
+    is_flooding,
+    known_deliveries,
+    record_price_change,
+    resolve_ad,
+)
 
 logger = logging.getLogger(__name__)
-
-#: Written to `AdDelivery.filter_reason` when the per-pass cap suppressed an ad. The filter
-#: never saw these — the column is reused because it is the only place a delivery can say
-#: why it was not sent, and "suppressed by a cap" is exactly that kind of answer. The prefix
-#: keeps them distinguishable from a rule's rejection.
-FLOOD_SUPPRESSED_REASON = "not sent: more than %d new ads for this query in one pass" % (
-    MAX_NEW_ADS_NOTIFIED_PER_PASS,
-)
 
 
 def _build_scrapers(session: requests.Session) -> dict[str, MarketplaceScraper]:
@@ -48,34 +50,27 @@ class QueryRunner:
         self.rows_seen_counter = 0
 
     def _get_known_delivery(self, product: Ad) -> AdDelivery | None:
-        """Has THIS query already seen this listing? Keys the dedup break."""
-        return (
-            AdDelivery.objects
-            .filter(
-                query=self.query,
-                ad__marketplace=product.marketplace,
-                ad__external_id=product.external_id,
-            )
-            .select_related("ad")
-            .first()
-        )
+        """Has THIS query already seen this listing? Keys the dedup break.
+
+        `int()` because Bazos HTML hands over `external_id` as the string it read from the URL,
+        while `known_deliveries` is keyed by the database's integer: without it every ad would
+        look unknown and the walk would never stop.
+        """
+        external_id = int(product.external_id)
+        return known_deliveries(self.query, product.marketplace, [external_id]).get(external_id)
 
     def _resolve_ad(self, product: Ad) -> Ad:
         """Global listing identity, shared across queries."""
-        existing = Ad.objects.filter(
-            marketplace=product.marketplace, external_id=product.external_id
-        ).first()
-        if existing is not None:
-            return existing
-        product.save()
-        # Resolve the ad's postal code here, not in run_filter, for two reasons: this is
-        # the process that owns a Tor session and knows how to pace, and doing it before
-        # the delivery row exists means the filter never races a half-warmed cache. Almost
-        # always a cache hit and no request at all — a query's ads come from a small,
-        # quickly-saturated set of postal codes. Unpaced on purpose: the miss is rare and
-        # the surrounding walk is already spaced.
-        ensure_postal_code(parse_postal_code(product.location), self.session)
-        return product
+        ad, created = resolve_ad(product)
+        if created:
+            # Resolve the ad's postal code here, not in run_filter, for two reasons: this is
+            # the process that owns a Tor session and knows how to pace, and doing it before
+            # the delivery row exists means the filter never races a half-warmed cache. Almost
+            # always a cache hit and no request at all — a query's ads come from a small,
+            # quickly-saturated set of postal codes. Unpaced on purpose: the miss is rare and
+            # the surrounding walk is already spaced.
+            ensure_postal_code(parse_postal_code(product.location), self.session)
+        return ad
 
     def _handle_new_product(self, product: Ad):
         """This query has found a listing it doesn't have a delivery for yet.
@@ -99,18 +94,11 @@ class QueryRunner:
         # detail fetch is skipped with it: 1 500 paced GETs is over an hour of Tor traffic
         # spent enriching ads that are not being delivered. `fetch_full_description` can
         # fill them in later if one turns out to matter.
-        flooding = self.new_product_counter >= MAX_NEW_ADS_NOTIFIED_PER_PASS
+        flooding = is_flooding(self.new_product_counter)
         if self.query.load_full_description and ad.full_description is None and not flooding:
             self.scraper.load_full_description(ad)
             ad.save()
-        _, created = AdDelivery.objects.get_or_create(
-            ad=ad, query=self.query,
-            defaults={
-                "status": AdStatus.SUPPRESSED if flooding else AdStatus.PENDING,
-                "filter_reason": FLOOD_SUPPRESSED_REASON if flooding else "",
-            },
-        )
-        if created:
+        if create_delivery(ad, self.query, flooding):
             self.new_product_counter += 1
             if flooding:
                 self.flood_suppressed_counter += 1
@@ -169,19 +157,12 @@ class QueryRunner:
     def run_new_query(self):
         self.query.new_query = False
 
-        counter = 0
+        # The cap is read from this module's namespace here, at call time, as it always was.
+        first_run = FirstRunRule(self.query.ignore_first_run, NEW_PRODUCT_LOAD_MAX)
         for product in self.scraper.run_query(self.query):
             self.rows_seen_counter += 1
-            if not product.topped:
-                counter += 1
-                # The cap bounds *notifications*, so it does not apply when the first run is
-                # suppressed — and stopping early there is what caused the 2026-09-20 flood:
-                # everything past the 50th stayed unknown to the query, so the next pass saw
-                # the remaining catalog as new and sent 1 536 messages in an hour. Suppressing
-                # the whole first walk is what `ignore_first_run` was always supposed to mean,
-                # and it stays bounded by the scraper's own max-pages net.
-                if counter >= NEW_PRODUCT_LOAD_MAX and not self.query.ignore_first_run:
-                    break
+            if first_run.should_stop_before(product.topped):
+                break
 
             with self._tolerating_one_bad_ad(product):
                 if self.query.ignore_first_run:
@@ -211,13 +192,12 @@ class QueryRunner:
         instead of giving up on the first stale-looking hit. Whatever the streak, the
         walk is still bounded by the scraper's own max-pages safety net.
         """
-        dedup_break_streak = getattr(self.scraper, "dedup_break_streak", 1)
-        known_streak = 0
+        walk_rule = ExistingWalkRule(getattr(self.scraper, "dedup_break_streak", 1))
         for product in self.scraper.run_query(self.query):
             self.rows_seen_counter += 1
             known_delivery = self._get_known_delivery(product)
             if known_delivery is None:
-                known_streak = 0
+                walk_rule.observe(product.topped, known=False)
                 with self._tolerating_one_bad_ad(product):
                     self._handle_new_product(product)
                 continue
@@ -227,34 +207,14 @@ class QueryRunner:
             # below: a skipped ad must not also cost the walk its stopping condition.
             if known_ad.price_raw != product.price_raw:
                 with self._tolerating_one_bad_ad(product):
-                    logger.info(
-                        "Price changed for ad %d: %s -> %s",
-                        known_ad.pk, known_ad.price_raw, product.price_raw,
-                    )
-                    PriceChange.objects.create(
-                        ad=known_ad,
-                        old_price=known_ad.price_raw,
-                        new_price=product.price_raw,
-                        old_price_amount=known_ad.price,
-                        new_price_amount=product.price,
-                    )
-                    known_ad.price_raw = product.price_raw
-                    known_ad.price = product.price
-                    known_ad.price_type = product.price_type
-                    known_ad.save(update_fields=["price_raw", "price", "price_type"])
-                    # A price change is a fact about the AD — every query watching it
-                    # re-enters the filter. Unconditional, matching pre-split behaviour
-                    # (including un-suppressing a SUPPRESSED delivery — see
-                    # AD_DELIVERY_SPLIT.md §3.2).
-                    AdDelivery.objects.filter(ad=known_ad).update(status=AdStatus.PRICE_CHANGED)
+                    record_price_change(known_ad, product)
             logger.debug("Product already exists %s", known_ad)
+            stop = walk_rule.observe(product.topped, known=True)
             if product.topped:
                 logger.debug("TOP product — continuing")
                 continue
-
-            known_streak += 1
-            if known_streak >= dedup_break_streak:
-                logger.debug("%d consecutive known ads — breaking", known_streak)
+            if stop:
+                logger.debug("%d consecutive known ads — breaking", walk_rule.known_streak)
                 break
 
     def run(self) -> int:
