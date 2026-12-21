@@ -67,8 +67,9 @@ class FirstRunRule:
         return self.counter >= self.limit and not self.ignore_first_run
 
 
-def is_flooding(new_deliveries_so_far: int) -> bool:
-    return new_deliveries_so_far >= MAX_NEW_ADS_NOTIFIED_PER_PASS
+def is_flooding(new_deliveries_so_far: int, limit: int | None = None) -> bool:
+    """`limit` is a parameter for the same reason as `FirstRunRule`'s: the caller's own name for the cap."""
+    return new_deliveries_so_far >= (MAX_NEW_ADS_NOTIFIED_PER_PASS if limit is None else limit)
 
 
 def known_deliveries(query: Query, marketplace: str, external_ids: Collection[int]) -> dict[int, AdDelivery]:
@@ -119,6 +120,16 @@ def create_delivery(ad: Ad, query: Query, flooding: bool) -> bool:
             "filter_reason": FLOOD_SUPPRESSED_REASON if flooding else "",
         },
     )
+    return created
+
+
+def create_suppressed_delivery(ad: Ad, query: Query) -> bool:
+    """A SUPPRESSED delivery with no reason, for a first run that must notify nobody; True if created.
+
+    Not `create_delivery(..., flooding=True)`: that one records the cap as the reason, and this is
+    not a cap. `get_or_create` for the same replay hazard.
+    """
+    _, created = AdDelivery.objects.get_or_create(ad=ad, query=query, defaults={"status": AdStatus.SUPPRESSED})
     return created
 
 

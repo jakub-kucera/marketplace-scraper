@@ -342,3 +342,36 @@ def test_record_price_change_logs_the_old_and_new_price_at_info(query, make_ad, 
         walk.record_price_change(known, seen)
 
     assert info.call_args.args == ("Price changed for ad %d: %s -> %s", known.pk, "900 Kč", "800 Kč")
+
+
+# ---------------------------------------------------------------------------
+# What the async walk needed from this module
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("so_far", "limit", "flooding"), [(2, 3, False), (3, 3, True), (4, 3, True), (0, 1, False), (1, 1, True)])
+def test_is_flooding_takes_the_cap_from_its_caller_when_given_one(so_far, limit, flooding):
+    assert walk.is_flooding(so_far, limit) is flooding
+
+
+@pytest.mark.django_db
+def test_create_suppressed_delivery_makes_a_suppressed_one_with_no_reason_and_says_it_was_new(query, make_ad):
+    ad = make_ad(query, 61)
+    ad.save()
+
+    created = walk.create_suppressed_delivery(ad, query)
+
+    delivery = AdDelivery.objects.get(ad=ad, query=query)
+    assert created is True
+    assert (delivery.status, delivery.filter_reason) == (AdStatus.SUPPRESSED, None)
+
+
+@pytest.mark.django_db
+def test_create_suppressed_delivery_leaves_an_existing_delivery_alone(query, make_ad, make_delivery):
+    ad = make_ad(query, 62)
+    ad.save()
+    make_delivery(ad, query, status=AdStatus.SENT)
+
+    created = walk.create_suppressed_delivery(ad, query)
+
+    assert created is False
+    assert AdDelivery.objects.get(ad=ad, query=query).status == AdStatus.SENT
