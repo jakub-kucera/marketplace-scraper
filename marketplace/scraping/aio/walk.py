@@ -10,6 +10,7 @@ streak, the first-run counter and the flood cap identical to the synchronous wal
 occurrence of an ad has always been written by the time the second one is read.
 """
 import logging
+from collections.abc import Callable
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 
@@ -33,6 +34,37 @@ from marketplace.scraping.bazos.user_agent import default_user_agent
 from marketplace.scraping.walk import ExistingWalkRule, FirstRunRule, existing_ads, is_flooding, known_deliveries
 
 logger = logging.getLogger(__name__)
+
+
+class Interrupted(Exception):
+    """The walk was stopped between pages because the runner is shutting down."""
+
+
+async def fetch_postal_code(client: AsyncClient, code: str) -> Geocode | None:
+    """`geocode_postal_code`'s policy: one unpaced attempt, and no failure ever raises.
+
+    The query already succeeded and its caller guards only `DatabaseError`; a blocked or failed
+    coordinate lookup is not worth losing a walk for, and the next pass gets it free. The request
+    is the Android app's, as the synchronous geocoder's is.
+    """
+    try:
+        response = await client.get_once(
+            BAZOS_ZIP_API_URL, params={"query": code}, headers={"User-Agent": default_user_agent()}
+        )
+        if response.status_code == 403:
+            logger.warning("Geocoding %s: this circuit's exit IP is blocked", code)
+            return None
+        if response.status_code != 200:
+            logger.warning("Geocoding %s returned HTTP %s", code, response.status_code)
+            return None
+        parsed = _parse_zip_response(response.text, code)
+        if parsed is None:
+            logger.info("zip.php knows no postal code %s", code)
+            return None
+        return Geocode(code, parsed["latitude"], parsed["longitude"], parsed["city"])
+    except Exception as e:
+        logger.warning("Geocoding %s failed: %s", code, e)
+        return None
 
 
 @dataclass(frozen=True)
@@ -75,8 +107,12 @@ def _lookup_page(query: Query, marketplace: str, listings: list[Listing]) -> _Pa
 
 
 class _Walk:
-    def __init__(self, query: Query, site: Site, client: AsyncClient, db: DB, writer: Writer, pacer: Pacer):
+    def __init__(
+        self, query: Query, site: Site, client: AsyncClient, db: DB, writer: Writer, pacer: Pacer,
+        stop: Callable[[], bool] | None,
+    ):
         self.query, self.site, self.client, self.db, self.writer, self.pacer = query, site, client, db, writer, pacer
+        self.stop = stop
         self.tracker = WriteTracker()
         self.is_new_query = query.new_query
         # Read from this module's namespace at call time, so a test can patch the cap here.
@@ -96,6 +132,8 @@ class _Walk:
             async for page in pages:
                 if await self._handle_page(page):
                     break
+                if self.stop is not None and self.stop():
+                    raise Interrupted("shutdown")
 
     async def _handle_page(self, page: list[Listing]) -> bool:
         """Handle one page; True when the walk must stop."""
@@ -201,39 +239,15 @@ class _Walk:
         code = parse_postal_code(listing.fields["location"])
         if not code or code in lookup.cached_codes or code in self.geocoded:
             return None
-        geocode = await self._fetch_postal_code(code)
+        geocode = await fetch_postal_code(self.client, code)
         if geocode is not None:
             self.geocoded.add(code)
         return geocode
 
-    async def _fetch_postal_code(self, code: str) -> Geocode | None:
-        """`geocode_postal_code`'s policy: one unpaced attempt, and no failure ever raises.
-
-        The query already succeeded and its caller guards only `DatabaseError`; a blocked or failed
-        coordinate lookup is not worth losing a walk for, and the next pass gets it free.
-        """
-        try:
-            response = await self.client.get_once(
-                BAZOS_ZIP_API_URL, params={"query": code}, headers={"User-Agent": default_user_agent()}
-            )
-            if response.status_code == 403:
-                logger.warning("Geocoding %s: this circuit's exit IP is blocked", code)
-                return None
-            if response.status_code != 200:
-                logger.warning("Geocoding %s returned HTTP %s", code, response.status_code)
-                return None
-            parsed = _parse_zip_response(response.text, code)
-            if parsed is None:
-                logger.info("zip.php knows no postal code %s", code)
-                return None
-            return Geocode(code, parsed["latitude"], parsed["longitude"], parsed["city"])
-        except Exception as e:
-            logger.warning("Geocoding %s failed: %s", code, e)
-            return None
-
 
 async def walk_query(
-    query: Query, site: Site, client: AsyncClient, db: DB, writer: Writer, pacer: Pacer
+    query: Query, site: Site, client: AsyncClient, db: DB, writer: Writer, pacer: Pacer,
+    *, stop: Callable[[], bool] | None = None,
 ) -> WalkOutcome:
     """Walk one query and return once every write it queued has been applied.
 
@@ -247,8 +261,11 @@ async def walk_query(
     barrier, so the caller records the query as failed. The passed `query` is left alone until the
     walk succeeds: a new query is then marked not new in the database and in memory, which is what
     the synchronous runner's `query.save()` does.
+
+    `stop` is asked between pages; once it is true the walk raises `Interrupted` after the barrier,
+    so a shutdown leaves every row the pages before it produced.
     """
-    walk = _Walk(query, site, client, db, writer, pacer)
+    walk = _Walk(query, site, client, db, writer, pacer, stop)
     failure: Exception | None = None
     try:
         await walk.fetch()

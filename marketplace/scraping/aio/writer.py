@@ -184,6 +184,7 @@ class Writer:
             maxsize=const.WRITE_QUEUE_MAXSIZE if maxsize is None else maxsize
         )
         self._task: asyncio.Task[None] | None = None
+        self._max_depth = 0
 
     async def __aenter__(self) -> "Writer":
         self._task = asyncio.create_task(self._consume())
@@ -197,6 +198,12 @@ class Writer:
     async def submit(self, command: Command | Barrier) -> None:
         """Queue a command; waits while the queue is full, which is the backpressure."""
         await self._queue.put(command)
+        self._max_depth = max(self._max_depth, self._queue.qsize())
+
+    def pop_max_depth(self) -> int:
+        """The deepest the queue has been since the last call, for the per-pass log line."""
+        depth, self._max_depth = self._max_depth, self._queue.qsize()
+        return depth
 
     async def flush(self, tracker: WriteTracker) -> None:
         """Return once every command submitted before this call has been applied."""
