@@ -27,6 +27,15 @@ logger = logging.getLogger(__name__)
 
 PRAGUE = ZoneInfo("Europe/Prague")
 
+#: Sent on every Sbazar request. A module constant so the async adapter sends exactly the same.
+REQUEST_HEADERS: dict[str, str] = {
+    "Accept": "application/json",
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36"
+    ),
+}
+
 
 class SbazarScraper:
     """MarketplaceScraper for Sbazar.cz, backed by its public JSON API."""
@@ -138,13 +147,7 @@ class SbazarScraper:
         response = self.session.get(
             url,
             params=params,
-            headers={
-                "Accept": "application/json",
-                "User-Agent": (
-                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36"
-                ),
-            },
+            headers=REQUEST_HEADERS,
             timeout=30,
         )
         response.raise_for_status()

@@ -19,3 +19,13 @@ def run(awaitable: Awaitable[T]) -> T:
         return await awaitable
 
     return async_to_sync(main)()
+
+
+class RecordingPacer:
+    """A `Pacer` that waits for nothing and remembers the bounds it was asked to wait for."""
+
+    def __init__(self) -> None:
+        self.waits: list[tuple[float, float]] = []
+
+    async def wait(self, bounds: tuple[float, float]) -> None:
+        self.waits.append(bounds)

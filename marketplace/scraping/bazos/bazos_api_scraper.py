@@ -115,6 +115,40 @@ def parse_listing_response(
     return payload, total
 
 
+def read_listing_response(response: Any, offset: int) -> tuple[list[dict], int | None]:
+    """`parse_listing_response` over a response object, from either HTTP client.
+
+    Each body is decoded only for the status that reads it: `.json()` on a 200 only (a block body
+    is not guaranteed to be JSON) and `.text` on a block only (on a 200 it would decode the page
+    twice). The statuses that end the query without raising are warned about here.
+    """
+    payload = response.json() if response.status_code == 200 else None
+    text = response.text if response.status_code in (403, 429) else ""
+    items, total = parse_listing_response(response.status_code, response.headers, payload, text)
+    if response.status_code != 200:
+        logger.warning("BazosApiScraper: status=%d fetching offset=%d, stopping query", response.status_code, offset)
+    return items, total
+
+
+def read_detail_response(response: Any, external_id: int) -> dict | None:
+    """The payload of an `ad-detail-2.php` response, None when it says there is nothing to apply.
+
+    Raised rather than folded into the unexpected-status branch: a block is retryable on a
+    different circuit and every other path here treats it that way, while "unexpected status" is
+    not. Returning None for a 403 would report "this ad has no description" for an ad nobody
+    actually looked at.
+    """
+    if response.status_code == 410:
+        logger.info("Ad %s no longer available (410 deleted)", external_id)
+        return None
+    if response.status_code in (403, 429):
+        raise MarketplaceBlockedError.from_response(response)
+    if response.status_code != 200:
+        logger.warning("Unexpected status=%d loading detail for ad %s", response.status_code, external_id)
+        return None
+    return response.json()
+
+
 def apply_detail_payload(product: Ad, data: dict) -> tuple[int, int]:
     """Copy an `ad-detail-2.php` payload onto `product`; return its `(email_id, phone_id)`.
 
@@ -228,14 +262,7 @@ class BazosApiScraper:
         if response is None:
             logger.warning("BazosApiScraper: no response fetching offset=%d, stopping query", offset)
             return [], None
-        # Each body is decoded only for the status that reads it: `.json()` on a block body may
-        # raise, and `.text` on a 200 would decode a whole page a second time.
-        payload = response.json() if response.status_code == 200 else None
-        text = response.text if response.status_code in (403, 429) else ""
-        items, total = parse_listing_response(response.status_code, response.headers, payload, text)
-        if response.status_code != 200:
-            logger.warning("BazosApiScraper: status=%d fetching offset=%d, stopping query", response.status_code, offset)
-        return items, total
+        return read_listing_response(response, offset)
 
     def fetch_by_ids(self, external_ids: list[int]) -> dict[int, dict] | None:
         """Bulk-fetch listings by id. Missing ids are simply absent from the result.
@@ -389,20 +416,10 @@ class BazosApiScraper:
                 "Failed to load detail for ad %s after %d attempts", product.external_id, MAX_ATTEMPTS
             )
             return product
-        if response.status_code == 410:
-            logger.info("Ad %s no longer available (410 deleted)", product.external_id)
+        data = read_detail_response(response, product.external_id)
+        if data is None:
             return product
-        # Raised rather than folded into the `!= 200` branch below: a block is retryable on
-        # a different circuit and every other path in this class treats it that way, while
-        # "unexpected status" is not. Returning the product unchanged for a 403 would report
-        # "this ad has no description" for an ad nobody actually looked at.
-        if response.status_code in (403, 429):
-            raise MarketplaceBlockedError.from_response(response)
-        if response.status_code != 200:
-            logger.warning("Unexpected status=%d loading detail for ad %s", response.status_code, product.external_id)
-            return product
-
-        email_id, phone_id = apply_detail_payload(product, response.json())
+        email_id, phone_id = apply_detail_payload(product, data)
         product.email_publisher, product.phone_publisher = BazosScraper._resolve_publishers(email_id, phone_id)
         return product
 
