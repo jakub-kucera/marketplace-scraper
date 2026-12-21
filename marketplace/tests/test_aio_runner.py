@@ -97,6 +97,7 @@ class World:
         self.responders = {name: SITES[name].responder(page_list) for name, page_list in pages.items()}
         self.requests: dict[str, list] = {name: [] for name in pages}
         self.loop_threads: set[int] = set()
+        self.use_tor = False  # True lets a client rotate, which a block needs in order to be retried
 
     def client(self, marketplace: str) -> AsyncClient:
         respond = self.responders[marketplace]
@@ -104,7 +105,7 @@ class World:
         def counted(base, params):
             self.loop_threads.add(threading.get_ident())
             return respond(base, params)
-        return AsyncClient(use_tor=False, transport=mock_transport(counted, self.requests[marketplace]))
+        return AsyncClient(use_tor=self.use_tor, transport=mock_transport(counted, self.requests[marketplace]))
 
 
 def make_runner(sites, world: World, **kwargs) -> AsyncScrapeRunner:
@@ -193,10 +194,10 @@ def test_a_pass_that_raises_is_posted_and_skipped_and_does_not_stop_the_other_si
     world = World(bazos=[items(1, 3)], sbazar=[items(500, 4)])
     real_load = runner_module._load_pass
 
-    def load(marketplace):
+    def load(marketplace, **kwargs):
         if marketplace == "bazos":
             raise RuntimeError("the database went away")
-        return real_load(marketplace)
+        return real_load(marketplace, **kwargs)
 
     with patch.object(runner_module, "_load_pass", load):
         run(make_runner(["bazos", "sbazar"], world).run())

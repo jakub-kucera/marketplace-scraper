@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from marketplace.const import BAZOS_ZIP_API_URL, MAX_NEW_ADS_NOTIFIED_PER_PASS, NEW_PRODUCT_LOAD_MAX
 from marketplace.geo import _parse_zip_response, parse_postal_code
 from marketplace.models import PostalCode, Query
+from marketplace.scraping.aio.shadow import NullWriter
 from marketplace.scraping.aio.sites import Listing, Site
 from marketplace.scraping.aio.transport import AsyncClient, Pacer
 from marketplace.scraping.aio.writer import (
@@ -108,11 +109,11 @@ def _lookup_page(query: Query, marketplace: str, listings: list[Listing]) -> _Pa
 
 class _Walk:
     def __init__(
-        self, query: Query, site: Site, client: AsyncClient, db: DB, writer: Writer, pacer: Pacer,
-        stop: Callable[[], bool] | None,
+        self, query: Query, site: Site, client: AsyncClient, db: DB, writer: Writer | NullWriter, pacer: Pacer,
+        stop: Callable[[], bool] | None, shadow: bool, observe: Callable[[list[Listing]], None] | None,
     ):
         self.query, self.site, self.client, self.db, self.writer, self.pacer = query, site, client, db, writer, pacer
-        self.stop = stop
+        self.stop, self.shadow, self.observe = stop, shadow, observe
         self.tracker = WriteTracker()
         self.is_new_query = query.new_query
         # Read from this module's namespace at call time, so a test can patch the cap here.
@@ -137,6 +138,8 @@ class _Walk:
 
     async def _handle_page(self, page: list[Listing]) -> bool:
         """Handle one page; True when the walk must stop."""
+        if self.observe is not None:
+            self.observe(page)
         if self.site.resolves_publishers_on_pages:
             # Parsing a Bazos page creates the publisher rows of every ad on it, including the ones
             # after a stop, and before any of them is handled.
@@ -184,7 +187,8 @@ class _Walk:
 
         flooding = is_flooding(self.new_count, MAX_NEW_ADS_NOTIFIED_PER_PASS)
         detail = None
-        if self.query.load_full_description and not flooding and not self._has_description(external_id, lookup):
+        wants_detail = self.query.load_full_description and not flooding and not self._has_description(external_id, lookup)
+        if wants_detail and not self.shadow:
             detail = await self.site.detail(self.client, self._as_stored(listing, lookup), self.pacer)
             self.described[external_id] = self._has_description(external_id, lookup) or detail.sets_description
 
@@ -234,7 +238,7 @@ class _Walk:
     async def _geocode_if_new(self, listing: Listing, lookup: _PageLookup) -> Geocode | None:
         """Only for an ad this walk is about to create, and only for a code nobody has resolved."""
         external_id = listing.external_id
-        if external_id in self.emitted or external_id in lookup.ads:
+        if self.shadow or external_id in self.emitted or external_id in lookup.ads:
             return None
         code = parse_postal_code(listing.fields["location"])
         if not code or code in lookup.cached_codes or code in self.geocoded:
@@ -246,8 +250,9 @@ class _Walk:
 
 
 async def walk_query(
-    query: Query, site: Site, client: AsyncClient, db: DB, writer: Writer, pacer: Pacer,
-    *, stop: Callable[[], bool] | None = None,
+    query: Query, site: Site, client: AsyncClient, db: DB, writer: Writer | NullWriter, pacer: Pacer,
+    *, stop: Callable[[], bool] | None = None, shadow: bool = False,
+    observe: Callable[[list[Listing]], None] | None = None,
 ) -> WalkOutcome:
     """Walk one query and return once every write it queued has been applied.
 
@@ -264,8 +269,12 @@ async def walk_query(
 
     `stop` is asked between pages; once it is true the walk raises `Interrupted` after the barrier,
     so a shutdown leaves every row the pages before it produced.
+
+    `shadow` is for a walk whose writer discards its commands: it fetches the listing pages and reads
+    the database for the stop rules, and nothing else (no geocoding, no detail fetches, and the query
+    is not marked not-new). `observe` is handed every page as it is parsed, before it is handled.
     """
-    walk = _Walk(query, site, client, db, writer, pacer, stop)
+    walk = _Walk(query, site, client, db, writer, pacer, stop, shadow, observe)
     failure: Exception | None = None
     try:
         await walk.fetch()
@@ -280,7 +289,7 @@ async def walk_query(
     if walk.tracker.error is not None:
         raise walk.tracker.error
 
-    if walk.is_new_query:
+    if walk.is_new_query and not shadow:
         await writer.submit(MarkNotNew(walk.tracker, query))
         await writer.flush(walk.tracker)
         if walk.tracker.error is not None:

@@ -15,6 +15,7 @@ import logging
 import signal
 from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from random import uniform
 
@@ -30,6 +31,7 @@ from marketplace.geo import normalize_postal_code
 from marketplace.models import PostalCode, Query, QueryRun
 from marketplace.scraping.aio.health import FailureStreaks, LoopLagSampler, PooledCanary
 from marketplace.scraping.aio.logging_bridge import offloaded_db_logging
+from marketplace.scraping.aio.shadow import NullWriter, ShadowRecorder
 from marketplace.scraping.aio.sites import site_for
 from marketplace.scraping.aio.transport import AsyncClient, Pacer
 from marketplace.scraping.aio.walk import Interrupted, fetch_postal_code, walk_query
@@ -46,13 +48,15 @@ logger = logging.getLogger(__name__)
 FORCE_RUN_POLL_SECONDS = 5.0
 
 
-def _load_pass(marketplace: str) -> list[Query]:
+def _load_pass(marketplace: str, *, disable_generated: bool = True) -> list[Query]:
     """The site's enabled queries in random order, with the rows `Query.url` and `str(query)` read.
 
     `select_related` is not tuning: the walk runs on the event loop, where a lazy foreign key
-    fetch raises `SynchronousOnlyOperation`.
+    fetch raises `SynchronousOnlyOperation`. The one write, disabling generated queries, is global
+    and idempotent as it is in the old runner, and is left out of a shadow pass.
     """
-    Query.objects.filter(randomly_generated=True).update(enabled=False)
+    if disable_generated:
+        Query.objects.filter(randomly_generated=True).update(enabled=False)
     queries = (
         Query.objects.filter(enabled=True, marketplace=marketplace)
         .select_related("category__section", "section")
@@ -79,6 +83,7 @@ class AsyncScrapeRunner:
         *,
         unsafe: bool = False,
         once: bool = False,
+        shadow: bool = False,
         client_factory: Callable[[str], AsyncClient] | None = None,
         ip_changer: IPChanger | None = None,
         pacer: Pacer | None = None,
@@ -88,6 +93,8 @@ class AsyncScrapeRunner:
         self.sites = sorted(set(sites))
         self.unsafe = unsafe
         self.once = once
+        self.shadow = shadow
+        self.recorder = ShadowRecorder(settings.ASYNC_SHADOW_LOG_PATH)
         self.db = DB()
         self.pacer = pacer or Pacer()
         self.interval_multiplier = NightMultiplier()
@@ -105,7 +112,7 @@ class AsyncScrapeRunner:
         self.canary = PooledCanary(len(self.sites), self.log)
         self.streaks = FailureStreaks(self.log)
         self.lag = LoopLagSampler()
-        self.writer: Writer | None = None
+        self.writer: Writer | NullWriter | None = None
         #: Site passes finished so far, for tests and the idle log line.
         self.passes: dict[str, int] = {site: 0 for site in self.sites}
 
@@ -138,10 +145,14 @@ class AsyncScrapeRunner:
                 if not self.once:
                     await self.stop.wait()
                 return
-            self.discord_loggers, self.summary_senders = await self.db.run(_load_senders)
+            if self.shadow:
+                logger.info("Shadow mode: nothing is written to the database or posted to Discord; ids go to %s",
+                            self.recorder.path)
+            else:
+                self.discord_loggers, self.summary_senders = await self.db.run(_load_senders)
             if self._ip_changer is None:
                 self._ip_changer = build_ip_changer()
-            async with Writer(self.db) as writer:
+            async with (NullWriter() if self.shadow else Writer(self.db)) as writer:
                 self.writer = writer
                 async with asyncio.TaskGroup() as group:
                     group.create_task(self._watch_force_run())
@@ -249,8 +260,9 @@ class AsyncScrapeRunner:
             return
         assert self.writer is not None
 
-        queries = await self.db.run(_load_pass, marketplace)
-        await self._ensure_filter_centres(queries, client)
+        queries = await self.db.run(partial(_load_pass, marketplace, disable_generated=not self.shadow))
+        if not self.shadow:
+            await self._ensure_filter_centres(queries, client)
 
         start = datetime.now(timezone.utc)
         results: list[QueryResult] = []
@@ -262,7 +274,7 @@ class AsyncScrapeRunner:
                 await self.pacer.wait(QUERY_WAIT_TIME)
             await self.log(f"running query {query}")
 
-            result = await self._run_query_with_rotation(query, client)
+            result = await self._run_query_with_rotation(query, client, pass_started=start)
             results.append(result)
             outcomes.append((query, result))
             if not result.failed:
@@ -271,6 +283,9 @@ class AsyncScrapeRunner:
         end = datetime.now(timezone.utc)
         await self.log(f"[{marketplace}] Finished running {len(queries)} queries in {end - start}. End time: {end}")
         if self.stop.is_set():
+            return
+        if self.shadow:
+            self._log_pass_stats(marketplace, began, results)
             return
         await self._send_pass_summary(PassSummary(started=start, finished=end, results=results))
         succeeded = [r for r in results if not r.failed]
@@ -308,7 +323,14 @@ class AsyncScrapeRunner:
             if geocode is not None:
                 await self.db.run(_upsert_postal_code, geocode)
 
-    async def _run_query_with_rotation(self, query: Query, client: AsyncClient) -> QueryResult:
+    async def _save(self, row: QueryRun | Query) -> None:
+        """Every write of the retry loop goes through here, so that a shadow run makes none."""
+        if not self.shadow:
+            await self.db.run(row.save)
+
+    async def _run_query_with_rotation(
+        self, query: Query, client: AsyncClient, *, pass_started: datetime | None = None
+    ) -> QueryResult:
         """`ScrapeRunner._run_query_with_rotation`, ported: a `QueryRun` per attempt, rotating and
         retrying when the marketplace 403s the *real* request.
 
@@ -317,18 +339,26 @@ class AsyncScrapeRunner:
         and retries up to `MAX_BLACKLIST_RETRIES`; a request failure (`requests` or httpx) is a
         warning and a failure with no retry; anything else, including a write that failed after the
         barrier, is logged with its traceback and fails the query.
+
+        In a shadow run nothing is saved, and a completed walk instead records the ids it parsed.
         """
         assert self.writer is not None
         for attempt in range(1, MAX_BLACKLIST_RETRIES + 1):
             query_run = QueryRun(query=query, run_start=datetime.now(timezone.utc))
-            await self.db.run(query_run.save)
+            await self._save(query_run)
+            parsed: list[int] = []
             try:
                 outcome = await walk_query(
                     query, site_for(query.marketplace), client, self.db, self.writer, self.pacer,
-                    stop=self.stop.is_set,
+                    stop=self.stop.is_set, shadow=self.shadow,
+                    observe=lambda page: parsed.extend(listing.external_id for listing in page),
                 )
-                await self.db.run(query.save)
+                await self._save(query)
                 query_run.new_ads_count = outcome.new_ads
+                if self.shadow:
+                    await self.recorder.record(
+                        query.marketplace, query.pk, pass_started or datetime.now(timezone.utc), parsed
+                    )
                 return await self.db.run(QueryResult.success, query, outcome.rows_seen, outcome.new_ads)
             except Interrupted:
                 query_run.success = False
@@ -354,7 +384,7 @@ class AsyncScrapeRunner:
                 return await self.db.run(QueryResult.failure, query, f"{type(e).__name__}: {e}", query_run.exit_ip)
             finally:
                 query_run.run_end = datetime.now(timezone.utc)
-                await self.db.run(query_run.save)
+                await self._save(query_run)
 
             # Only the MarketplaceBlockedError path falls through to here.
             if attempt >= MAX_BLACKLIST_RETRIES:
