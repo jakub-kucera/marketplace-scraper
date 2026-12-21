@@ -1,8 +1,7 @@
 import logging
 import re
 from ipaddress import ip_address
-
-from requests import Response
+from typing import Protocol
 
 logger = logging.getLogger(__name__)
 
@@ -14,6 +13,17 @@ BLOCKED_IP_PATTERN = re.compile(r"IP:\s*([0-9a-fA-F.:]+)")
 #: The bodies are ~90 bytes. Anything longer is not one of them, and a 403 that served a
 #: whole page should not cost a scan of it.
 BLOCKED_BODY_SCAN_CHARS = 400
+
+
+class HasText(Protocol):
+    """Anything with a `.text` body: `requests.Response` and `httpx.Response` both qualify.
+
+    A read-only property, not `text: str`: a bare attribute declares a settable member, and
+    `Response.text` is a property, so mypy would refuse the very class this exists to accept.
+    """
+
+    @property
+    def text(self) -> str: ...
 
 
 class MarketplaceBlockedError(Exception):
@@ -42,7 +52,7 @@ class MarketplaceBlockedError(Exception):
         self.exit_ip = exit_ip
 
     @classmethod
-    def from_response(cls, response: Response) -> "MarketplaceBlockedError":
+    def from_response(cls, response: HasText) -> "MarketplaceBlockedError":
         """Build the error from a block response, lifting the exit IP out of its body.
 
         The message is deliberately left at the default rather than made to include the
