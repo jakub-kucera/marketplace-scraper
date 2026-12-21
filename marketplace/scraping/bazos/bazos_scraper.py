@@ -30,6 +30,33 @@ from ip_changer.tor import PROXIES
 logger = logging.getLogger(__name__)
 
 
+def _iter_listing_page(html: str, page_url: str) -> Iterator[dict]:
+    soup = BeautifulSoup(html, 'html.parser')
+    for product_raw in soup.find_all(class_='inzeraty'):
+        parsed = BazosScraper._parse_product(product_raw)
+        parsed['url'] = urljoin(page_url, parsed['url'])
+        yield parsed
+
+
+def parse_listing_page(html: str, page_url: str) -> list[dict]:
+    """Every listing on one results page as `_parse_product` dicts, links made absolute.
+
+    Pure: no database, so the publisher rows are `build_ad`'s business, not this function's.
+    `get_page_products` iterates the generator underneath instead of this list so that each ad's
+    publishers are still written as that ad is parsed, as they were before the split.
+    """
+    return list(_iter_listing_page(html, page_url))
+
+
+def parse_detail_page(html: str) -> str | None:
+    """The `.popisdetail` text of an ad page, or None when the block is absent.
+
+    None and "" are different outcomes: a removed listing has no block, an ad can have a blank one.
+    """
+    detail = BeautifulSoup(html, 'html.parser').find(class_='popisdetail')
+    return None if detail is None else detail.text
+
+
 class BazosScraper:
     marketplace: str = Marketplace.BAZOS
 
@@ -40,6 +67,12 @@ class BazosScraper:
         else:
             self.session = requests.Session()
             self.session.proxies = PROXIES
+
+    @classmethod
+    def page_urls(cls, query: Query) -> Iterator[str]:
+        if query.category or query.section:
+            return cls.create_url_category(query)
+        return cls.create_url_general(query)
 
     @classmethod
     def create_url_category(cls, query: Query) -> Iterator[str]:
@@ -182,11 +215,8 @@ class BazosScraper:
         return email_publisher, phone_publisher
 
     @staticmethod
-    def extract_product(product_raw) -> Ad:
-        """Parse an ad element and resolve its publisher records. Composes
-        :meth:`_parse_product` (pure) and :meth:`_resolve_publishers` (DB).
-        """
-        parsed = BazosScraper._parse_product(product_raw)
+    def build_ad(parsed: dict) -> Ad:
+        """An unsaved `Ad` from a parsed listing, with its publisher rows resolved (DB writes)."""
         email_publisher, phone_publisher = BazosScraper._resolve_publishers(
             parsed['publisher_email'], parsed['publisher_phone']
         )
@@ -208,16 +238,18 @@ class BazosScraper:
             view_count=parsed['view_count'],
         )
 
+    @staticmethod
+    def extract_product(product_raw) -> Ad:
+        """Parse an ad element and resolve its publisher records. Composes
+        :meth:`_parse_product` (pure) and :meth:`build_ad` (DB).
+        """
+        return BazosScraper.build_ad(BazosScraper._parse_product(product_raw))
+
     def get_page_products(self, response: Response | None) -> Iterator[Ad]:
         if response is None:
             return
-        soup = BeautifulSoup(response.text, 'html.parser')
-        product_elements = soup.find_all(class_='inzeraty')
-
-        for product_raw in product_elements:
-            product = self.extract_product(product_raw)
-            product.url = urljoin(response.url, product.url)
-            yield product
+        for parsed in _iter_listing_page(response.text, response.url):
+            yield self.build_ad(parsed)
 
     def run_request(self, url: str, extra_args: dict | None = None) -> Response | None:
         extra_args = {"timeout": BAZOS_REQUEST_TIMEOUT, **(extra_args or {})}
@@ -268,25 +300,19 @@ class BazosScraper:
         # any query with load_full_description=True. Roughly half of exits are blocked.
         if response.status_code == 403:
             raise MarketplaceBlockedError.from_response(response)
-        soup = BeautifulSoup(response.text, 'html.parser')
-        detail = soup.find(class_='popisdetail')
-        if detail is None:
+        description = parse_detail_page(response.text)
+        if description is None:
             # A removed listing, or a page shape this parser does not know. Returning the
             # product unchanged keeps "no description available" a normal outcome rather
             # than an exception that costs the caller its whole walk.
             logger.warning("No description block on %s (removed, or unexpected page)", product.url)
             return product
-        product.full_description = detail.text
+        product.full_description = description
         return product
 
     def run_query(self, query: Query) -> Iterator[Ad]:
-        if query.category or query.section:
-            url_iter = self.create_url_category(query)
-        else:
-            url_iter = self.create_url_general(query)
-
         page_num = 0
-        for url in url_iter:
+        for url in self.page_urls(query):
             page_num += 1
             logger.debug("Fetching page url=%s", url)
 
