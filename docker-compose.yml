@@ -48,6 +48,21 @@ services:
       - postgres
       - tor_proxy
 
+  # The async scraper loop. It idles until ASYNC_SCRAPER_SITES in .env names a marketplace, and
+  # `run_scraper` skips whatever that names, so adding a site here is the whole cutover and removing
+  # it the whole rollback. The long grace period lets a shutdown finish the page it is on and drain
+  # its write queue before Docker kills it.
+  marketplace_scraper_async:
+    <<: *app
+    environment:
+      <<: *app-env
+      TOR_PROXY_IP: tor_proxy
+    command: ["python", "manage.py", "run_scraper_async"]
+    stop_grace_period: 120s
+    depends_on:
+      - postgres
+      - tor_proxy
+
   marketplace_filter:
     <<: *app
     environment:
