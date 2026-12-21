@@ -1,7 +1,7 @@
 ---
 title: Backlog Ideas — Not Yet in Any Stage
 status: active
-updated: 2026-09-18
+updated: 2026-12-21
 verified: 2026-09-18
 ---
 
@@ -167,6 +167,10 @@ but never built.
   [`JOB_QUEUE.md`](../proposals/JOB_QUEUE.md) §2 calls the `requires_bazos_session` lock the
   prerequisite for raising it - so whoever builds that lock unblocks both this idea and Phase 4
   there. Read it before designing a second one.
+  ⚠️ **Corrected 2026-12-21**: that reason is stale. Every job now builds its own Tor credential, so
+  no session is shared; what one worker protects is two chunked jobs that write without a lock (see
+  the `Q_CLUSTER` bullet in CLAUDE.md). The async plan in
+  [`ASYNC_SCRAPER.md`](../proposals/ASYNC_SCRAPER.md) does not need the lock.
 - Django **5.2** (current `pyproject.toml` pin; this bullet said 4.1 until 2026-09-18) has native
   async ORM methods (`afilter`, `acreate`, etc.), so wrapping in `sync_to_async` shouldn't be
   necessary for new async code - but the codebase uses none of this today, so it's new territory,
