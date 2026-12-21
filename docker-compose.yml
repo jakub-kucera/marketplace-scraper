@@ -1,20 +1,35 @@
-# POSTGRES_HOST is pinned per-service below rather than left to .env, the same way the
+# POSTGRES_HOST is pinned in x-app-env below rather than left to .env, the same way the
 # backup service already does it. `environment:` overrides `env_file:`, so containers always
 # reach the `postgres` service by its compose name — which frees .env's POSTGRES_HOST to be
 # the value host-side tooling needs (`localhost`), for `pytest` and a non-containerised
 # `manage.py`. Before this, .env had to say `postgres` for the containers, and nothing on the
 # host could connect at all.
+#
+# YAML merge keys are shallow: a service that writes its own `environment:` replaces the whole
+# mapping from the anchor, so each one spells `environment: {<<: *app-env, ...}`.
+x-app-env: &app-env
+  PYTHONUNBUFFERED: 1
+  POSTGRES_HOST: postgres
+
+# What the five app services share. `init: true` puts tini in front as PID 1. The kernel
+# ignores SIGTERM for a PID 1 that installed no handler, and run_scraper, run_filter and
+# run_sender install none, so without it `docker compose stop` can only wait out the grace
+# period and then kill them.
+x-app: &app
+  build: .
+  image: marketplace-app:latest
+  restart: always
+  env_file: .env
+  init: true
+  volumes:
+    - .:/app
+
 services:
   marketplace_scraper:
-    build: .
-    restart: always
-    env_file: .env
+    <<: *app
     environment:
-      POSTGRES_HOST: postgres
+      <<: *app-env
       TOR_PROXY_IP: tor_proxy
-      PYTHONUNBUFFERED: 1
-    volumes:
-      - .:/app
     depends_on:
       - postgres
       - tor_proxy
@@ -23,59 +38,39 @@ services:
   # every scheduled and on-demand job, so if it is down, background work silently stops:
   # the `cluster-heartbeat` schedule exists to make that silence visible.
   marketplace_qcluster:
-    build: .
-    restart: always
-    env_file: .env
+    <<: *app
     environment:
-      PYTHONUNBUFFERED: 1
-      POSTGRES_HOST: postgres
+      <<: *app-env
       TOR_PROXY_IP: tor_proxy
     command: ["python", "manage.py", "qcluster"]
-    volumes:
-      - .:/app
     depends_on:
       - postgres
       - tor_proxy
 
   marketplace_filter:
-    build: .
-    restart: always
-    env_file: .env
+    <<: *app
     environment:
-      PYTHONUNBUFFERED: 1
-      POSTGRES_HOST: postgres
+      <<: *app-env
     command: ["python", "manage.py", "run_filter"]
-    volumes:
-      - .:/app
     depends_on:
       - postgres
 
   marketplace_sender:
-    build: .
-    restart: always
-    env_file: .env
+    <<: *app
     environment:
-      PYTHONUNBUFFERED: 1
-      POSTGRES_HOST: postgres
+      <<: *app-env
     command: ["python", "manage.py", "run_sender"]
-    volumes:
-      - .:/app
     depends_on:
       - postgres
 
   marketplace_server:
-    build: .
-    restart: always
-    env_file: .env
+    <<: *app
     environment:
-      POSTGRES_HOST: postgres
+      <<: *app-env
       TOR_PROXY_IP: tor_proxy
-      PYTHONUNBUFFERED: 1
     command: ["python", "manage.py", "runserver", "0.0.0.0:8000"]
     ports:
       - "8000:8000"
-    volumes:
-      - .:/app
     depends_on:
       - postgres
       - tor_proxy
@@ -121,8 +116,8 @@ services:
     build: ./tor_proxy
     restart: always
     ports:
-      - "9050:9050"
-      - "9051:9051"
+      - "127.0.0.1:9050:9050"
+      - "127.0.0.1:9051:9051"
     environment:
       PASSWORD: root
       TOR_NewCircuitPeriod: 9999999
