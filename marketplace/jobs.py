@@ -483,8 +483,16 @@ def sync_vinted_catalogs() -> str:
     still reference it. That report is the entire point of scheduling this: `catalog_ids`
     live in a JSONField and are not an FK, so a retired id fails as an empty result rather
     than as an error. Vinted queries have already gone silently dead for eight days once.
+
+    Skipped without a Vinted query, since no `catalog_ids` can go stale. The check is here and
+    not in the command, because setting up a first Vinted query needs the command to run.
     """
     from io import StringIO
+
+    from marketplace.models import Marketplace, Query
+
+    if not Query.objects.filter(marketplace=Marketplace.VINTED).exists():
+        return "skipped: no Vinted queries"
 
     out = StringIO()
     call_command("create_vinted_catalogs", stdout=out)
