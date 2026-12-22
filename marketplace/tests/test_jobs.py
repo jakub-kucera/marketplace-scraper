@@ -409,11 +409,28 @@ def test_vinted_catalog_sync_wraps_the_command():
     """The report is the point: `catalog_ids` live in a JSONField and are not an FK, so a
     retired node fails as an empty result rather than as an error."""
     from marketplace import jobs
+    from marketplace.models import Marketplace, Query
+
+    Query.objects.create(text="macbook", marketplace=Marketplace.VINTED)
 
     with patch.object(jobs, "call_command") as call:
         jobs.sync_vinted_catalogs()
 
     assert call.call_args.args[0] == "create_vinted_catalogs"
+
+
+@pytest.mark.django_db
+def test_vinted_catalog_sync_sends_nothing_without_a_vinted_query():
+    from marketplace import jobs
+    from marketplace.models import Marketplace, Query
+
+    Query.objects.create(text="macbook", marketplace=Marketplace.BAZOS)
+
+    with patch.object(jobs, "call_command") as call:
+        result = jobs.sync_vinted_catalogs()
+
+    call.assert_not_called()
+    assert "no Vinted queries" in result
 
 
 @pytest.mark.django_db
