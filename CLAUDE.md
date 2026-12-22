@@ -347,6 +347,8 @@ How to write a test. The test *infrastructure* - real Postgres, the `TEST_DB=sql
 ## Committing
 
 - **Do not add a `Co-Authored-By: Claude` trailer** - commit as the user only. The default behaviour adds one; this repo overrides that. Commits made before 2026-09-18 carry the trailer, and that history stays as it is.
+- **Changes reach `main` through a PR**, because opening one is what triggers the automatic Claude review (`claude-code-review.yml`); a direct push gets none. Skip it only for a small change that cannot alter runtime behaviour (a typo, a comment, a doc fix), or when the user says to.
+- **Before calling a PR ready, wait for CI and the review, then answer every finding**: fix it, or say why it is wrong. Check each one against the code first, since the reviewer misses the deliberate oddities too. Merging is the user's decision.
 
 ## Writing style
 
