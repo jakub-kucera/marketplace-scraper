@@ -1,6 +1,7 @@
 from datetime import time
 
 from django.apps import AppConfig
+from django.conf import settings
 
 
 class BuyoutConfig(AppConfig):
@@ -50,7 +51,14 @@ class BuyoutConfig(AppConfig):
         One run is ~68 requests and under a minute; it flags what moved and queues the
         chunked re-price itself. Cadence is editable in the admin afterwards - tighten it
         around a launch week if bids start moving intraday.
+
+        Opt-in, so a copy of this public repo does not start requesting mp.cz unasked. The
+        tasks check the setting too: `ensure_schedules` never deletes a row, so one created
+        while it was on keeps firing.
         """
+        if not settings.BUYOUT_ENABLED:
+            return
+
         from django_q.models import Schedule
 
         from buyout.jobs import REFRESH_BUYOUT_INDEX
