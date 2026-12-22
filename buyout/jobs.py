@@ -24,9 +24,14 @@ logger = logging.getLogger(__name__)
 REFRESH_BUYOUT_INDEX = "buyout.jobs.refresh_buyout_index"
 PRICE_BUYOUT_MODELS = "buyout.jobs.price_buyout_models"
 
+DISABLED = "disabled: BUYOUT_ENABLED is off, nothing requested from mp.cz"
+
 
 def refresh_buyout_index() -> str:
     """Record every model's top bid, flag what needs a re-price, and queue that re-price."""
+    if not settings.BUYOUT_ENABLED:
+        return DISABLED
+
     result = refresh_index(MpczClient())
     summary = result.summary()
     if result.flagged:
@@ -48,6 +53,9 @@ def price_buyout_models(rounds_left: int | None = None) -> str:
     the next day; a chunk where *every* model failed raises, because an unreachable mp.cz
     reported as a green row would be invisible.
     """
+    if not settings.BUYOUT_ENABLED:
+        return DISABLED
+
     chunk = getattr(settings, "BUYOUT_PRICING_CHUNK_SIZE", BUYOUT_PRICING_CHUNK_SIZE)
     rounds_left = getattr(settings, "BUYOUT_MAX_CHUNK_ROUNDS", BUYOUT_MAX_CHUNK_ROUNDS) if rounds_left is None else rounds_left
     due = list(BuyoutModel.objects.filter(needs_pricing=True).order_by("priced_at", "pk")[:chunk])

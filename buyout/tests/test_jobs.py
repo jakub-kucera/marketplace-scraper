@@ -1,14 +1,21 @@
 """The scheduled index and the chunked, self-re-enqueueing re-price."""
 from datetime import time
+from unittest.mock import Mock
 
 import pytest
 from django.test import override_settings
 from django_q.models import Schedule
 
 from buyout import jobs
+from buyout.apps import BuyoutConfig
 from buyout.models import BuyoutModel, BuyoutQuote
 from buyout.tests.fakes import FakeClient
 from buyout.tests.test_catalog import WATCHED, mpcz_with_a_macbook
+
+
+@pytest.fixture(autouse=True)
+def buyout_enabled(settings):
+    settings.BUYOUT_ENABLED = True
 
 
 @pytest.fixture
@@ -25,11 +32,51 @@ def fake(monkeypatch):
     return client
 
 
-def test_the_index_is_scheduled_daily_at_seven():
-    from marketplace.jobs import SCHEDULES
+@pytest.fixture
+def schedules(monkeypatch):
+    """`ready()` already ran under whatever the developer's `.env` says, so registration is
+    replayed into an empty registry."""
+    registry: dict = {}
+    monkeypatch.setattr("marketplace.jobs.SCHEDULES", registry)
+    return registry
 
-    spec = SCHEDULES["refresh-buyout-index"]
+
+def test_the_index_is_scheduled_daily_at_seven_when_enabled(schedules):
+    BuyoutConfig._register_schedule()
+
+    spec = schedules["refresh-buyout-index"]
     assert (spec.func, spec.schedule_type, spec.at) == (jobs.REFRESH_BUYOUT_INDEX, Schedule.DAILY, time(7, 0))
+
+
+def test_nothing_is_scheduled_when_disabled(schedules, settings):
+    settings.BUYOUT_ENABLED = False
+
+    BuyoutConfig._register_schedule()
+
+    assert schedules == {}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("task", [jobs.refresh_buyout_index, jobs.price_buyout_models])
+def test_a_disabled_task_sends_and_queues_nothing(task, settings, queued, monkeypatch):
+    """A `Schedule` row outlives the setting, and the admin can enqueue both tasks, so the
+    tasks themselves have to refuse. A flagged model is what gives the re-price work to do."""
+    client = Mock(side_effect=mpcz_with_a_macbook)
+    monkeypatch.setattr(jobs, "MpczClient", client)
+    settings.BUYOUT_WATCHED = WATCHED
+    settings.BUYOUT_PRICING_CHUNK_SIZE = 1
+    jobs.refresh_buyout_index()
+    assert BuyoutModel.objects.filter(needs_pricing=True).count() == 2
+    client.reset_mock()
+    queued.clear()
+    settings.BUYOUT_ENABLED = False
+
+    result = task()
+
+    assert "disabled" in result
+    client.assert_not_called()
+    assert queued == []
+    assert BuyoutModel.objects.filter(needs_pricing=True).count() == 2
 
 
 @pytest.mark.parametrize("dotted", [jobs.REFRESH_BUYOUT_INDEX, jobs.PRICE_BUYOUT_MODELS])

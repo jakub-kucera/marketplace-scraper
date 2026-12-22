@@ -373,6 +373,8 @@ PRICE_MODEL_SHADOW_MODE: bool = env.bool("PRICE_MODEL_SHADOW_MODE", default=True
 # Overrides marketplace.const.STORE_SELLER_REVIEWS without a code change. See that constant for
 # what turning it on starts collecting, and about whom.
 STORE_SELLER_REVIEWS: bool = env.bool("STORE_SELLER_REVIEWS", default=False)
+# Opt-in: on, the instance requests mp.cz's whole buyout index every day (buyout/jobs.py).
+BUYOUT_ENABLED: bool = env.bool("BUYOUT_ENABLED", default=False)
 
 # --- LLM layer (llm/) -------------------------------------------------------
 # Defaults to NULL: a provider that declines every call and touches no network, so the
