@@ -155,7 +155,10 @@ class AsyncScrapeRunner:
             async with (NullWriter() if self.shadow else Writer(self.db)) as writer:
                 self.writer = writer
                 async with asyncio.TaskGroup() as group:
-                    group.create_task(self._watch_force_run())
+                    if not self.shadow:
+                        # The flag file is shared through the bind mount: a shadow run beside the
+                        # live scraper must not consume a button press meant for it.
+                        group.create_task(self._watch_force_run())
                     group.create_task(self.lag.run(self._finished))
                     site_tasks = [group.create_task(self._site_loop(site)) for site in self.sites]
                     group.create_task(self._close_when_done(site_tasks))

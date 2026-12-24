@@ -131,13 +131,13 @@ def test_the_shadow_walk_stops_where_the_live_data_says_it_would(shadow_log):
 def test_one_json_line_is_appended_per_site_query_and_pass(shadow_log):
     first, second = make_query("one", "bazos"), make_query("two", "bazos")
     world = World(bazos=[items(1, 3)])
-    runner = make_runner(["bazos"], world, shadow=True, once=False, interval=lambda: 3600.0, force_run_poll=0.01)
+    # A short first sleep and then a long one: exactly two passes before the stop.
+    intervals = iter([0.01])
+    runner = make_runner(["bazos"], world, shadow=True, once=False, interval=lambda: next(intervals, 3600.0))
 
     async def main():
         import asyncio
         task = asyncio.create_task(runner.run())
-        await wait_for(lambda: runner.passes["bazos"] == 1)
-        Path(settings.FORCE_RUN_FLAG_PATH).touch()  # the `flag` fixture's path
         await wait_for(lambda: runner.passes["bazos"] == 2)
         runner.request_stop()
         await task
@@ -151,6 +151,30 @@ def test_one_json_line_is_appended_per_site_query_and_pass(shadow_log):
     assert all(e["external_ids"] == [1, 2, 3] for e in entries)
     starts = [parse_moment(e["pass_started_at"]) for e in entries]
     assert all(start.tzinfo is not None for start in starts) and sorted(starts) == starts
+
+
+def test_a_shadow_run_leaves_the_force_run_flag_to_the_live_runner(shadow_log):
+    """Every service bind-mounts the checkout, so the flag file is shared: a shadow process that
+    consumed it would swallow a button press meant for the live scraper running beside it."""
+    make_query("one", "bazos")
+    world = World(bazos=[items(1, 3)])
+    runner = make_runner(["bazos"], world, shadow=True, once=False, interval=lambda: 3600.0, force_run_poll=0.01)
+    flag_path = Path(settings.FORCE_RUN_FLAG_PATH)
+
+    async def main():
+        import asyncio
+        task = asyncio.create_task(runner.run())
+        await wait_for(lambda: runner.passes["bazos"] == 1)
+        flag_path.touch()
+        await asyncio.sleep(0.2)  # twenty polls of a watcher, if one were running
+        seen = flag_path.exists(), runner.passes["bazos"]
+        runner.request_stop()
+        await task
+        return seen
+
+    still_there, passes = run(main())
+    assert still_there, "the shadow run deleted the live runner's force-run flag"
+    assert passes == 1, "the shadow run woke early on a flag that was not meant for it"
 
 
 def test_a_blocked_attempt_records_nothing_and_the_retry_that_works_records_its_ids(shadow_log):
