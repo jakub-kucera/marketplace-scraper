@@ -3,8 +3,11 @@ name: Tests
 on:
   push:
     branches: [main]
+  # Every pull request, whatever its base. A stacked PR targets the branch below it, and the old
+  # `branches: [main]` filter left every PR above the first one untested. Both jobs run on
+  # GitHub-hosted runners with read-only permissions, so a PR into any branch is no riskier than
+  # one into main.
   pull_request:
-    branches: [main]
 
 # Neither job needs more than reading the checkout - without this they'd inherit the
 # repo's default_workflow_permissions (write), which is more than a PR from an outside
