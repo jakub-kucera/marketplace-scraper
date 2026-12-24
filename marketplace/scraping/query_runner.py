@@ -1,12 +1,14 @@
 import logging
 from contextlib import contextmanager
+from datetime import datetime
 
 import requests
 from django.db import DatabaseError
+from django.db.models import Max
 
 from marketplace.const import MAX_NEW_ADS_NOTIFIED_PER_PASS, NEW_PRODUCT_LOAD_MAX
 from marketplace.geo import ensure_postal_code, parse_postal_code
-from marketplace.models import Ad, AdDelivery, AdStatus, Marketplace, PriceChange, Query
+from marketplace.models import Ad, AdDelivery, AdStatus, Marketplace, PriceChange, Query, QueryRun
 from marketplace.scraping.bazos.bazos_api_scraper import BazosApiScraper
 from marketplace.scraping.bazos.bazos_scraper import BazosScraper
 from marketplace.scraping.marketplace import MarketplaceScraper
@@ -58,6 +60,15 @@ class QueryRunner:
             )
             .select_related("ad")
             .first()
+        )
+
+    def _last_completed_run_end(self) -> datetime | None:
+        """None when no run is on record, and the walk then stops at any known ad. `run_end` as well
+        as `success`, which a run killed midway still carries from the row's default."""
+        return (
+            QueryRun.objects
+            .filter(query=self.query, success=True, run_end__isnull=False)
+            .aggregate(last=Max("run_end"))["last"]
         )
 
     def _resolve_ad(self, product: Ad) -> Ad:
@@ -210,7 +221,11 @@ class QueryRunner:
         SbazarScraper sets a higher streak so the walk tolerates that interleaving
         instead of giving up on the first stale-looking hit. Whatever the streak, the
         walk is still bounded by the scraper's own max-pages safety net.
+
+        Ads stored since the query's last completed run don't count. A walk that failed partway
+        stored them and never read what was below, so stopping at one would lose that for good.
         """
+        last_completed = self._last_completed_run_end()
         dedup_break_streak = getattr(self.scraper, "dedup_break_streak", 1)
         known_streak = 0
         for product in self.scraper.run_query(self.query):
@@ -250,6 +265,9 @@ class QueryRunner:
             logger.debug("Product already exists %s", known_ad)
             if product.topped:
                 logger.debug("TOP product — continuing")
+                continue
+
+            if last_completed is not None and known_delivery.created > last_completed:
                 continue
 
             known_streak += 1
