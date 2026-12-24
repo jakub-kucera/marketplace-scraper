@@ -33,6 +33,7 @@ psycopg2-binary = "^2.9.10"
 django-unfold = "^0.106"
 django-q2 = "^1.11"
 curl-cffi = "^0.17"
+httpx = {extras = ["socks"], version = "^0.29.0"}
 
 
 [tool.poetry.group.dev.dependencies]

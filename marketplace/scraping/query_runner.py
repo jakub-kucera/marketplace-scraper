@@ -6,7 +6,7 @@ from django.db import DatabaseError
 
 from marketplace.const import MAX_NEW_ADS_NOTIFIED_PER_PASS, NEW_PRODUCT_LOAD_MAX
 from marketplace.geo import ensure_postal_code, parse_postal_code
-from marketplace.models import Ad, AdDelivery, AdStatus, Marketplace, Query
+from marketplace.models import Ad, AdDelivery, Marketplace, Query
 from marketplace.scraping.bazos.bazos_api_scraper import BazosApiScraper
 from marketplace.scraping.bazos.bazos_scraper import BazosScraper
 from marketplace.scraping.marketplace import MarketplaceScraper
@@ -17,6 +17,7 @@ from marketplace.scraping.walk import (
     ExistingWalkRule,
     FirstRunRule,
     create_delivery,
+    create_suppressed_delivery,
     is_flooding,
     known_deliveries,
     record_price_change,
@@ -167,12 +168,7 @@ class QueryRunner:
             with self._tolerating_one_bad_ad(product):
                 if self.query.ignore_first_run:
                     ad = self._resolve_ad(product)
-                    # get_or_create, not create: same replay hazard as _handle_new_product
-                    # — an interrupted-then-replayed backfill pass must not re-raise on a
-                    # product this query already suppressed.
-                    AdDelivery.objects.get_or_create(
-                        ad=ad, query=self.query, defaults={"status": AdStatus.SUPPRESSED}
-                    )
+                    create_suppressed_delivery(ad, self.query)
                 else:
                     self._handle_new_product(product)
 

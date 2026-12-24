@@ -107,6 +107,15 @@ COMPARE_MAX_ADS: Final[int] = 200
 # connection, and run_request carried no timeout at all — a single hung GET stalled the
 # pass with nothing to interrupt it. Connect is generous because it covers circuit build.
 BAZOS_REQUEST_TIMEOUT: Final[tuple[float, float]] = (20.0, 30.0)
+# The scheme of the async client's Tor proxy URL. Measured 2026-12-21 against a local Tor
+# container with httpx 0.29: `socks5h` and `socks5` both fetched a v3 .onion address, which only
+# resolves inside Tor, so httpx's SOCKS transport hands the host name to the proxy under either
+# scheme. `socks5h` is kept to match what `requests` is given in `ip_changer.tor.tor_proxies`.
+ASYNC_SOCKS_SCHEME: Final[str] = "socks5h"
+# How many database commands the async fetchers may have queued ahead of the one writer. The bound
+# is the backpressure: a fetcher that gets this far ahead waits, rather than holding a whole pass
+# of parsed pages in memory on a Pi while a slow write catches up.
+WRITE_QUEUE_MAXSIZE: Final[int] = 200
 # Pacing for `load_full_description`. Unpaced before this, so a query finding N new ads
 # fired N back-to-back detail GETs immediately after its listing page — a 15-new-ad
 # `Práce` pass on 2026-08-23 sent 15 in a row. Bursts, not steady volume, are what the
