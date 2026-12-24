@@ -15,6 +15,7 @@ from typing import TypeVar
 import httpx
 import requests_random_user_agent  # type: ignore
 from django.conf import settings
+from socksio.exceptions import SOCKSError
 
 import ip_changer.tor  # noqa: F401  importing it strips the phone and tablet agents from the shared pool
 from marketplace.const import ASYNC_SOCKS_SCHEME, BAZOS_REQUEST_TIMEOUT, MAX_ATTEMPTS, MAX_BLACKLIST_RETRIES
@@ -55,6 +56,7 @@ class AsyncClient:
 
     def _build(self) -> httpx.AsyncClient:
         connect, read = BAZOS_REQUEST_TIMEOUT
+        self._connect_timeout = connect
         return httpx.AsyncClient(
             proxy=self.proxy_url if self._transport is None else None,
             transport=self._transport,
@@ -71,11 +73,33 @@ class AsyncClient:
         headers: dict | None = None,
         timeout: float | None = None,
     ) -> httpx.Response:
-        """One attempt; transport errors propagate. For callers whose sync twin does not retry."""
-        return await self._client.get(
-            url, params=params, headers=headers,
-            timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
-        )
+        """One attempt; transport errors propagate. For callers whose sync twin does not retry.
+
+        The connect budget is enforced here because httpcore applies its own to the TCP connect and
+        to TLS but not to the SOCKS handshake between them, and that is where Tor holds a request
+        while it builds a circuit. It also lets a malformed handshake out as a bare `SOCKSError`.
+        """
+        budget = self._connect_timeout if timeout is None else timeout
+        loop = asyncio.get_running_loop()
+        try:
+            async with asyncio.timeout(budget) as connecting:
+
+                async def trace(event: str, info: dict) -> None:
+                    # Armed again for each new connection, since a redirect can open a second one.
+                    if event.endswith("connect_tcp.started"):
+                        connecting.reschedule(loop.time() + budget)
+                    elif event.endswith("send_request_headers.started"):
+                        connecting.reschedule(None)
+
+                return await self._client.get(
+                    url, params=params, headers=headers,
+                    timeout=httpx.USE_CLIENT_DEFAULT if timeout is None else timeout,
+                    extensions={"trace": trace},
+                )
+        except TimeoutError as e:
+            raise httpx.ConnectTimeout(f"no connection within {budget:g} s") from e
+        except SOCKSError as e:
+            raise httpx.ProxyError(f"SOCKS handshake failed: {e}") from e
 
     async def get(
         self,
