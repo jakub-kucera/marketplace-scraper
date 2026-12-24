@@ -10,10 +10,12 @@ Uses the same `Query` fields as `BazosScraper` (text, section/category,
 price_lower/upper, location_center/radius) — no model changes required.
 """
 import logging
+from collections.abc import Mapping
 from datetime import datetime
 from random import uniform
 from time import sleep
-from typing import Iterator
+from types import SimpleNamespace
+from typing import Any, Iterator
 
 import requests
 from django.utils import timezone
@@ -94,6 +96,62 @@ def parse_listing_item(item: dict) -> dict:
     }
 
 
+def parse_listing_response(
+    status_code: int, headers: Mapping[str, str], payload: Any, text: str
+) -> tuple[list[dict], int | None]:
+    """What one `ads.php` listing response means: its items and the query's total, or a block.
+
+    `payload` is the decoded JSON and is only read on a 200: a block body is not guaranteed to be
+    JSON, so the caller must not decode it before this has had its say. `text` is that same body,
+    for the exit IP a 403 or 429 names. `headers` is looked up with the lower-case name, which
+    `requests` and httpx both match case-insensitively; a plain dict would not.
+    """
+    if status_code in (403, 429):
+        raise MarketplaceBlockedError.from_response(SimpleNamespace(text=text))
+    if status_code != 200:
+        return [], None
+    total_header = headers.get("x-total-count")
+    total = int(total_header) if total_header is not None else None
+    return payload, total
+
+
+def apply_detail_payload(product: Ad, data: dict) -> tuple[int, int]:
+    """Copy an `ad-detail-2.php` payload onto `product`; return its `(email_id, phone_id)`.
+
+    Pure: no database. Resolving the two ids into publisher rows is the caller's job, so this can
+    run anywhere the payload is already in hand. A 0 id is Bazos's "no publisher of that kind".
+    """
+    product.full_description = data.get("description")
+
+    api_price_type = data.get("price_type")
+    if api_price_type in _API_PRICE_TYPE_MAP:
+        # `price` is a string even here, and for non-EXACT types it just echoes the
+        # placeholder ("Dohodou", not a number or null) — only int() it for EXACT, and
+        # even then defensively: a malformed/missing value must not raise and abort
+        # the pass (see _handle_new_product's docstring on load_full_description
+        # exceptions) — fall back to the listing-parsed price/price_type instead.
+        if api_price_type == "EXACT":
+            try:
+                product.price = int(data["price"])
+                product.price_type = PriceType.EXACT
+            except (KeyError, TypeError, ValueError):
+                logger.warning(
+                    "Bazos API price_type=EXACT but price=%r isn't a plain int for ad %s — "
+                    "keeping listing-parsed price=%s",
+                    data.get("price"), product.external_id, product.price,
+                )
+        else:
+            product.price_type = _API_PRICE_TYPE_MAP[api_price_type]
+            product.price = None
+    elif api_price_type:
+        logger.warning(
+            "Unrecognised Bazos API price_type=%r for ad %s — keeping listing-parsed price_type=%s",
+            api_price_type, product.external_id, product.price_type,
+        )
+
+    return int(data.get("email_id") or 0), int(data.get("phone_id") or 0)
+
+
 class BazosApiScraper:
     marketplace: str = Marketplace.BAZOS_API
 
@@ -170,14 +228,14 @@ class BazosApiScraper:
         if response is None:
             logger.warning("BazosApiScraper: no response fetching offset=%d, stopping query", offset)
             return [], None
-        if response.status_code in (403, 429):
-            raise MarketplaceBlockedError.from_response(response)
+        # Each body is decoded only for the status that reads it: `.json()` on a block body may
+        # raise, and `.text` on a 200 would decode a whole page a second time.
+        payload = response.json() if response.status_code == 200 else None
+        text = response.text if response.status_code in (403, 429) else ""
+        items, total = parse_listing_response(response.status_code, response.headers, payload, text)
         if response.status_code != 200:
             logger.warning("BazosApiScraper: status=%d fetching offset=%d, stopping query", response.status_code, offset)
-            return [], None
-        total_header = response.headers.get("x-total-count")
-        total = int(total_header) if total_header is not None else None
-        return response.json(), total
+        return items, total
 
     def fetch_by_ids(self, external_ids: list[int]) -> dict[int, dict] | None:
         """Bulk-fetch listings by id. Missing ids are simply absent from the result.
@@ -344,38 +402,8 @@ class BazosApiScraper:
             logger.warning("Unexpected status=%d loading detail for ad %s", response.status_code, product.external_id)
             return product
 
-        data = response.json()
-        product.full_description = data.get("description")
-
-        api_price_type = data.get("price_type")
-        if api_price_type in _API_PRICE_TYPE_MAP:
-            # `price` is a string even here, and for non-EXACT types it just echoes the
-            # placeholder ("Dohodou", not a number or null) — only int() it for EXACT, and
-            # even then defensively: a malformed/missing value must not raise and abort
-            # the pass (see _handle_new_product's docstring on load_full_description
-            # exceptions) — fall back to the listing-parsed price/price_type instead.
-            if api_price_type == "EXACT":
-                try:
-                    product.price = int(data["price"])
-                    product.price_type = PriceType.EXACT
-                except (KeyError, TypeError, ValueError):
-                    logger.warning(
-                        "Bazos API price_type=EXACT but price=%r isn't a plain int for ad %s — "
-                        "keeping listing-parsed price=%s",
-                        data.get("price"), product.external_id, product.price,
-                    )
-            else:
-                product.price_type = _API_PRICE_TYPE_MAP[api_price_type]
-                product.price = None
-        elif api_price_type:
-            logger.warning(
-                "Unrecognised Bazos API price_type=%r for ad %s — keeping listing-parsed price_type=%s",
-                api_price_type, product.external_id, product.price_type,
-            )
-
-        product.email_publisher, product.phone_publisher = BazosScraper._resolve_publishers(
-            int(data.get("email_id") or 0), int(data.get("phone_id") or 0)
-        )
+        email_id, phone_id = apply_detail_payload(product, response.json())
+        product.email_publisher, product.phone_publisher = BazosScraper._resolve_publishers(email_id, phone_id)
         return product
 
     def run_query(self, query: Query) -> Iterator[Ad]:

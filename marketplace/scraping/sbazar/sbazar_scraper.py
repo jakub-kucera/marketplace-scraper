@@ -44,7 +44,12 @@ class SbazarScraper:
         self.session = session
 
     # ---------- protocol member 1 ----------
-    def run_query(self, query: Query) -> Iterator[Ad]:
+    @staticmethod
+    def search_request(query: Query) -> tuple[str, dict[str, Any]]:
+        """The site's base URL and the search params for a page, before `offset` is added.
+
+        The params are a fresh dict on every call, so a caller can set `offset` on it freely.
+        """
         extra_params = dict(query.extra_params)
         base_url = extra_params.pop("base_url", SBAZAR_BASE_URL)
 
@@ -56,6 +61,25 @@ class SbazarScraper:
         if query.price_upper:
             params["price_to"] = query.price_upper
         params.update(extra_params)   # category_id comes from here
+        return base_url, params
+
+    @staticmethod
+    def _search_total(payload: dict[str, Any]) -> int | None:
+        return (payload.get("pagination") or {}).get("total")
+
+    @staticmethod
+    def parse_search_payload(payload: dict[str, Any], base_url: str) -> tuple[list[Ad], int | None]:
+        """A search page as unsaved Ads, plus the query's total if the payload gives one.
+
+        Maps every row before returning, so a malformed row raises with none of the page handed
+        over. `run_query` maps lazily instead and keeps the ads before it: a query whose first
+        page holds one bad row would otherwise store nothing from that page on every pass.
+        """
+        ads = [SbazarScraper._map_item(row, base_url) for row in payload.get("results") or []]
+        return ads, SbazarScraper._search_total(payload)
+
+    def run_query(self, query: Query) -> Iterator[Ad]:
+        base_url, params = self.search_request(query)
 
         offset = 0
         for _ in range(SBAZAR_MAX_PAGES):
@@ -67,13 +91,23 @@ class SbazarScraper:
             for row in results:
                 yield self._map_item(row, base_url)
             offset += len(results)
-            total = (payload.get("pagination") or {}).get("total")
+            total = self._search_total(payload)
             if total is not None and offset >= total:
                 return
             if len(results) < SBAZAR_PAGE_SIZE:
                 return
 
     # ---------- protocol member 2 ----------
+    @staticmethod
+    def apply_detail_payload(ad: Ad, payload: dict[str, Any]) -> Ad:
+        description = payload.get("description") or ""
+        if not description:
+            logger.debug("Sbazar detail for ad %s carried no description", ad.external_id)
+            return ad
+        ad.full_description = description
+        ad.short_description = description[:300]      # column is 300 — see spec §6.2
+        return ad
+
     def load_full_description(self, ad: Ad) -> Ad:
         """NOT a no-op: `description` is absent from every search result.
 
@@ -85,13 +119,7 @@ class SbazarScraper:
         except requests.RequestException as e:
             logger.info("Sbazar detail fetch failed for ad %s: %s", ad.external_id, e)
             return ad
-        description = payload.get("description") or ""
-        if not description:
-            logger.debug("Sbazar detail for ad %s carried no description", ad.external_id)
-            return ad
-        ad.full_description = description
-        ad.short_description = description[:300]      # column is 300 — see spec §6.2
-        return ad
+        return self.apply_detail_payload(ad, payload)
 
     # ---------- protocol member 3 ----------
     def check_blacklisted(self) -> bool:
