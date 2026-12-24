@@ -10,32 +10,19 @@ import signal
 import threading
 from unittest.mock import patch
 
+import httpx
 import pytest
 from django.test import override_settings
 
+from marketplace.const import QUERY_WAIT_TIME
 from marketplace.models import Ad, AdDelivery, Marketplace, PostalCode, Query, QueryRun
 from marketplace.scraping.aio import runner as runner_module
 from marketplace.scraping.aio.runner import AsyncScrapeRunner
 from marketplace.scraping.aio.transport import AsyncClient
 from marketplace.tests.aio_support import RecordingPacer, run
-from marketplace.tests.test_async_equivalence import SITES, Spec, chunks, items, mock_transport
+from marketplace.tests.test_async_equivalence import BAZOS_SEARCH, SITES, Spec, chunks, items, mock_transport
 from senders.models import Discord
 from senders.services.discord_sender import DiscordSender
-
-
-class Changer:
-    """The synchronous IP changer the leak check uses, minus any network."""
-
-    def __init__(self, local: bool = False) -> None:
-        self.local = local
-        self.check_threads: list[int] = []
-
-    def check_ip_local(self) -> bool:
-        self.check_threads.append(threading.get_ident())
-        return self.local
-
-    def rotate_circuit(self) -> bool:
-        return True
 
 
 class Channel:
@@ -76,6 +63,12 @@ def closed_connections():
         yield closer
 
 
+@pytest.fixture(autouse=True)
+def tor(settings):
+    """DUMMY skips the leak check, and a developer's `.env` may say so."""
+    settings.IP_CHANGER_TYPE = "TOR"
+
+
 @pytest.fixture
 def flag(tmp_path):
     path = tmp_path / "force_run.flag"
@@ -97,6 +90,8 @@ class World:
         self.responders = {name: SITES[name].responder(page_list) for name, page_list in pages.items()}
         self.requests: dict[str, list] = {name: [] for name in pages}
         self.loop_threads: set[int] = set()
+        self.egress = "185.220.101.7"  # what the IP echo answers; None fails the lookup
+        self.egress_checks: list[str] = []  # the site whose client asked
         self.use_tor = False  # True lets a client rotate, which a block needs in order to be retried
 
     def client(self, marketplace: str) -> AsyncClient:
@@ -105,11 +100,20 @@ class World:
         def counted(base, params):
             self.loop_threads.add(threading.get_ident())
             return respond(base, params)
-        return AsyncClient(use_tor=self.use_tor, transport=mock_transport(counted, self.requests[marketplace]))
+        site_transport = mock_transport(counted, self.requests[marketplace])
+
+        def route(request: httpx.Request):
+            if str(request.url) != runner_module.IP_ECHO_URL:
+                return site_transport.handler(request)
+            self.egress_checks.append(marketplace)
+            if self.egress is None:
+                raise httpx.ConnectError("refused")
+            return httpx.Response(200, text=f"{self.egress}\n")
+
+        return AsyncClient(use_tor=self.use_tor, transport=httpx.MockTransport(route))
 
 
 def make_runner(sites, world: World, **kwargs) -> AsyncScrapeRunner:
-    kwargs.setdefault("ip_changer", Changer())
     kwargs.setdefault("pacer", RecordingPacer())
     kwargs.setdefault("once", True)
     kwargs.setdefault("interval", lambda: 3600.0)
@@ -163,29 +167,60 @@ def test_each_site_posts_its_own_digest_and_the_log_lines_reach_the_logging_chan
     assert any("Finished running 1 queries" in text for text in logged)
 
 
-def test_the_leak_check_and_every_discord_post_run_on_threads_of_their_own(discord, channel, flag):
+def test_every_discord_post_runs_on_a_thread_of_its_own(discord, channel, flag):
     """Not on the event loop, which would stall every site, and not on the database thread."""
     make_query("html", "bazos")
     world = World(bazos=[items(1, 3)])
-    changer = Changer()
     database_thread = threading.get_ident()  # `async_to_sync` runs thread-sensitive code on the caller's
 
-    run(make_runner(["bazos"], world, ip_changer=changer).run())
+    run(make_runner(["bazos"], world).run())
 
     loop_thread = next(iter(world.loop_threads))
     assert loop_thread != database_thread
-    assert changer.check_threads and not set(changer.check_threads) & {loop_thread, database_thread}
     assert channel.posts and not {thread for _, thread in channel.posts} & {loop_thread, database_thread}
 
 
-def test_a_local_ip_skips_the_site_pass_but_not_the_other_sites_and_says_so(discord, channel, flag):
+def test_a_local_ip_skips_the_site_pass_and_says_so(discord, channel, flag):
     make_query("html", "bazos")
     world = World(bazos=[items(1, 3)])
+    world.egress = "192.168.1.20"
 
-    run(make_runner(["bazos"], world, ip_changer=Changer(local=True)).run())
+    with override_settings(LOCAL_IP_SUBNET="192.168.1.0/24"):
+        run(make_runner(["bazos"], world).run())
 
     assert not QueryRun.objects.exists() and not world.requests["bazos"]
     assert "WARNING: IP IS LOCAL, skipping this pass" in channel.texts
+
+
+def test_each_site_checks_for_a_leak_through_the_client_it_scrapes_with(discord, channel, flag):
+    """A check on any other connection passes while a client that lost its proxy leaks the home IP."""
+    make_query("html", "bazos")
+    make_query("sbazar", "sbazar")
+    world = World(bazos=[items(1, 3)], sbazar=[items(500, 3)])
+
+    run(make_runner(["bazos", "sbazar"], world).run())
+
+    assert sorted(world.egress_checks) == ["bazos", "sbazar"]
+
+
+def test_a_failed_egress_lookup_skips_the_pass(discord, channel, flag):
+    make_query("html", "bazos")
+    world = World(bazos=[items(1, 3)])
+    world.egress = None
+
+    run(make_runner(["bazos"], world).run())
+
+    assert not QueryRun.objects.exists() and not world.requests["bazos"]
+    assert any("Pass FAILED (RuntimeError: could not look up the egress IP)" in text for text in channel.texts)
+
+
+@pytest.mark.parametrize("changer_type, use_tor", [("TOR", True), ("DUMMY", False)])
+def test_the_client_a_site_gets_goes_through_tor_unless_tor_is_switched_off(changer_type, use_tor):
+    with override_settings(IP_CHANGER_TYPE=changer_type):
+        client = AsyncScrapeRunner(["bazos"])._client_factory("bazos")
+
+    assert client.use_tor is use_tor
+    assert (client.proxy_url is not None) is use_tor
 
 
 def test_a_pass_that_raises_is_posted_and_skipped_and_does_not_stop_the_other_site(discord, channel, flag):
@@ -217,6 +252,105 @@ def test_under_unsafe_a_pass_that_raises_stops_the_runner_instead(discord, chann
 
     assert [str(e) for e in getattr(raised.value, "exceptions", [raised.value])] == ["boom"]
     assert not channel.texts or not any("Pass FAILED" in text for text in channel.texts)
+
+
+# ---------------------------------------------------------------------------
+# Alerts and pass housekeeping: the wiring, since the classes behind it have tests of their own
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("sites, passes, alerts", [
+    (["bazos"], 2, 1),
+    (["bazos", "sbazar"], 1, 0),
+    (["bazos", "sbazar"], 2, 1),
+])
+def test_passes_that_parse_no_rows_raise_the_canary_scaled_by_the_number_of_sites(
+    discord, channel, flag, sites, passes, alerts
+):
+    for site in sites:
+        make_query(site, site)
+    waits = {site: iter([0.0] * (passes - 1)) for site in sites}
+    runner = make_runner(sites, World(bazos=[[]], sbazar=[[]]), once=False)
+
+    async def sleep(site, seconds):
+        await runner.stop.wait() if next(waits[site], None) is None else None
+
+    async def main():
+        task = asyncio.create_task(runner.run())
+        await wait_for(lambda: set(runner.passes.values()) == {passes})
+        runner.request_stop()
+        await task
+
+    with patch.object(runner, "_sleep", sleep), override_settings(ZERO_ROWS_ALERT_THRESHOLD=2):
+        run(main())
+
+    assert len([text for text in channel.texts if "parsed ZERO rows" in text]) == alerts
+
+
+def test_a_query_that_keeps_failing_is_named_in_the_logging_channel(discord, channel, flag):
+    make_query("rtx 3080", "sbazar")
+    world = World(sbazar=[items(1, 3)])
+    world.responders["sbazar"] = lambda base, params: Spec(503, "unavailable")
+    intervals = iter([0.0])
+    runner = make_runner(["sbazar"], world, once=False, interval=lambda: next(intervals, 3600.0))
+
+    async def main():
+        task = asyncio.create_task(runner.run())
+        await wait_for(lambda: runner.passes["sbazar"] == 2)
+        runner.request_stop()
+        await task
+
+    with override_settings(QUERY_FAILURE_ALERT_THRESHOLD=2):
+        run(main())
+
+    (alert,) = [text for text in channel.texts if "has failed 2 consecutive passes" in text]
+    assert "rtx 3080" in alert
+
+
+def test_section_and_category_queries_run_and_survive_a_retry(discord, channel, flag, section, category):
+    """Both read a foreign key to build their URL, which is an ORM call on the event loop unless
+    the row was loaded with it."""
+    make_query("by section", "bazos", section=section)
+    make_query("by category", "bazos", category=category)
+    world = World(bazos=[items(1, 3)])
+    world.use_tor = True
+    serve, blocked = world.responders["bazos"], []
+
+    def block_each_query_once(base, params):
+        if params.get("hledat") not in blocked:
+            blocked.append(params.get("hledat"))
+            return Spec(403, "<H1>Forbidden</H1> IP: 37.114.63.5")
+        offset = base.rstrip("/").rsplit("/", 1)[-1]  # the stand-in site only knows the general search
+        return serve(BAZOS_SEARCH, {**params, "crz": offset}) if offset.isdigit() else serve(base, params)
+
+    world.responders["bazos"] = block_each_query_once
+    run(make_runner(["bazos"], world).run())
+
+    runs = sorted(QueryRun.objects.values_list("query__text", "success"))
+    assert runs == [("by category", False), ("by category", True), ("by section", False), ("by section", True)]
+
+
+def test_a_discord_webhook_that_refuses_costs_no_scraping(discord, flag):
+    make_query("html", "bazos")
+    world = World(bazos=[items(1, 3)])
+
+    with patch.object(DiscordSender, "send_plain", side_effect=RuntimeError("429")):
+        run(make_runner(["bazos"], world).run())
+
+    assert QueryRun.objects.get().success is True and AdDelivery.objects.count() == 3
+
+
+def test_queries_are_paced_between_them_and_generated_ones_are_switched_off(discord, channel, flag):
+    for text in ("one", "two", "three"):
+        make_query(text, "sbazar")
+    generated = make_query("generated", "sbazar", randomly_generated=True)
+    world = World(sbazar=[items(1, 3)])
+    pacer = RecordingPacer()
+
+    run(make_runner(["sbazar"], world, pacer=pacer).run())
+
+    assert pacer.waits.count(QUERY_WAIT_TIME) == 2
+    generated.refresh_from_db()
+    assert generated.enabled is False and not QueryRun.objects.filter(query=generated).exists()
 
 
 # ---------------------------------------------------------------------------
@@ -436,7 +570,7 @@ def failures_logged(spec_for_listing) -> tuple[list, list]:
 
     world.responders["sbazar"] = serve
     with patch.object(runner_module, "logger") as log:
-        run(make_runner(["sbazar"], world, ip_changer=Changer()).run())
+        run(make_runner(["sbazar"], world).run())
     return log.warning.call_args_list, log.exception.call_args_list
 
 

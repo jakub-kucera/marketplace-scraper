@@ -4,7 +4,7 @@
 leak guard, walks its enabled queries in random order and posts its digest, on its own schedule and
 its own Tor circuit, so a slow or retried query on one site no longer delays the others. Everything
 that touches the database goes through one `DB` and one `Writer`, and everything that is a plain
-blocking call (the leak check, Discord) goes through `asyncio.to_thread`.
+blocking call (Discord) goes through `asyncio.to_thread`.
 
 What this deliberately keeps from the old runner, because the numbers behind it were measured there:
 the retry loop around a query (`_run_query_with_rotation`, ported line by line), `QueryRun` rows per
@@ -16,6 +16,7 @@ import signal
 from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from functools import partial
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from random import uniform
 
@@ -24,7 +25,6 @@ import requests
 from django.conf import settings
 from django.db import close_old_connections
 
-from ip_changer.ip_changer import IPChanger
 from marketplace.const import MAX_BLACKLIST_RETRIES, QUERY_WAIT_TIME
 from marketplace.exceptions import MarketplaceBlockedError
 from marketplace.geo import normalize_postal_code
@@ -38,7 +38,6 @@ from marketplace.scraping.aio.walk import Interrupted, fetch_postal_code, walk_q
 from marketplace.scraping.aio.writer import DB, Writer, _upsert_postal_code
 from marketplace.scraping.interval_multiplier import NightMultiplier
 from marketplace.scraping.pass_summary import PassSummary, QueryResult
-from marketplace.scraping.session import build_ip_changer
 from senders.models import Discord
 from senders.services.discord_sender import DiscordSender
 
@@ -46,6 +45,7 @@ logger = logging.getLogger(__name__)
 
 #: How often the force-run watcher looks for the flag file, as the old runner's sleep ticks did.
 FORCE_RUN_POLL_SECONDS = 5.0
+IP_ECHO_URL = "https://icanhazip.com"
 
 
 def _load_pass(marketplace: str, *, disable_generated: bool = True) -> list[Query]:
@@ -85,7 +85,6 @@ class AsyncScrapeRunner:
         once: bool = False,
         shadow: bool = False,
         client_factory: Callable[[str], AsyncClient] | None = None,
-        ip_changer: IPChanger | None = None,
         pacer: Pacer | None = None,
         interval: Callable[[], float] | None = None,
         force_run_poll: float = FORCE_RUN_POLL_SECONDS,
@@ -99,14 +98,12 @@ class AsyncScrapeRunner:
         self.pacer = pacer or Pacer()
         self.interval_multiplier = NightMultiplier()
         self._client_factory = client_factory or self._default_client
-        self._ip_changer = ip_changer
         self._interval = interval or self._next_interval
         self._force_run_poll = force_run_poll
 
         self.stop = asyncio.Event()
         self._finished = asyncio.Event()
         self._force = {site: asyncio.Event() for site in self.sites}
-        self._ip_lock = asyncio.Lock()
         self.discord_loggers: list[DiscordSender] = []
         self.summary_senders: list[DiscordSender] = []
         self.canary = PooledCanary(len(self.sites), self.log)
@@ -150,8 +147,6 @@ class AsyncScrapeRunner:
                             self.recorder.path)
             else:
                 self.discord_loggers, self.summary_senders = await self.db.run(_load_senders)
-            if self._ip_changer is None:
-                self._ip_changer = build_ip_changer()
             async with (NullWriter() if self.shadow else Writer(self.db)) as writer:
                 self.writer = writer
                 async with asyncio.TaskGroup() as group:
@@ -245,19 +240,23 @@ class AsyncScrapeRunner:
             except asyncio.TimeoutError:
                 pass
 
-    async def _ip_is_local(self) -> bool:
-        """The leak check, which makes a blocking request and so runs on a thread; one at a time,
-        since the changer's session is shared."""
-        assert self._ip_changer is not None
-        async with self._ip_lock:
-            return await asyncio.to_thread(self._ip_changer.check_ip_local)
+    @staticmethod
+    async def _ip_is_local(client: AsyncClient) -> bool:
+        """The leak check, through the client that scrapes: one that had lost its proxy would pass
+        a check made on any other connection. Raises when the lookup fails, which skips the pass."""
+        if settings.IP_CHANGER_TYPE == "DUMMY":  # the setting, not `client.use_tor`, which is what is in doubt
+            return False
+        response = await client.get(IP_ECHO_URL)
+        if response is None:
+            raise RuntimeError("could not look up the egress IP")
+        return ip_address(response.text.strip()) in ip_network(settings.LOCAL_IP_SUBNET)
 
     async def _site_pass(self, marketplace: str, client: AsyncClient) -> None:
         loop = asyncio.get_running_loop()
         began = loop.time()
         await self.log(f"[{marketplace}] Waking up at {datetime.now(timezone.utc)}")
         await self.db.run(close_old_connections)
-        if await self._ip_is_local():
+        if await self._ip_is_local(client):
             # Once per site pass, not once per query: it is a property of the transport.
             await self.log("WARNING: IP IS LOCAL, skipping this pass", level=logging.WARNING)
             return
