@@ -12,9 +12,10 @@ x-app-env: &app-env
   POSTGRES_HOST: postgres
 
 # What the five app services share. `init: true` puts tini in front as PID 1. The kernel
-# ignores SIGTERM for a PID 1 that installed no handler, and run_scraper, run_filter and
-# run_sender install none, so without it `docker compose stop` can only wait out the grace
-# period and then kill them.
+# ignores SIGTERM for a PID 1 that installed no handler, and run_scraper and run_filter install
+# none, so without it `docker compose stop` can only wait out the grace period and then kill
+# them. run_sender installs one: a batch is one transaction, and dying inside it would post the
+# same ads again on the next start.
 x-app: &app
   build: .
   image: marketplace-app:latest

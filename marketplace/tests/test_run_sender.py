@@ -11,6 +11,8 @@ status there — see docs/archive/shipped/AD_DELIVERY_SPLIT.md.
 DiscordSender.from_model is patched throughout, so no webhook is ever built and
 nothing reaches the network.
 """
+import os
+import signal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -423,3 +425,64 @@ def test_a_permanent_failure_is_announced_to_the_logging_channel(query, make_ad,
     assert delivery.status == AdStatus.FAILED
     fake.send_plain.assert_called_once()
     assert "permanently failed" in fake.send_plain.call_args[0][0]
+
+
+# ---------------------------------------------------------------------------
+# Shutdown
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def ignored_sigterm():
+    """The command must install its own handler. Ignored here, so one that does not is a failed
+    assertion rather than a killed test run."""
+    previous = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    yield
+    signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("once", [True, False])
+def test_sigterm_mid_batch_keeps_what_was_posted_and_leaves_the_rest_queued(
+    query, make_ad, make_delivery, ignored_sigterm, once
+):
+    """A batch is one transaction, so dying inside it rolls back ads Discord already has, and the
+    next start posts them again."""
+    deliveries = []
+    for bazos_id in (11, 12, 13, 14):
+        ad = make_ad(query, bazos_id=bazos_id)
+        ad.save()
+        deliveries.append(make_delivery(ad, query, status=AdStatus.APPROVED))
+    posted = []
+
+    def post(ads):
+        posted.append(ads[0].external_id)
+        if len(posted) == 2:
+            os.kill(os.getpid(), signal.SIGTERM)
+        assert len(posted) <= 4, "still polling after SIGTERM"
+
+    fake_sender = MagicMock(spec=DiscordSender)
+    fake_sender.send_sendable.side_effect = post
+    with patch.object(DiscordSender, "from_model", return_value=fake_sender), \
+            patch("marketplace.management.commands.run_sender.sleep", side_effect=AssertionError("slept")):
+        call_command("run_sender", once=once)
+
+    for delivery in deliveries:
+        delivery.refresh_from_db()
+    assert posted == [11, 12]
+    assert [d.status for d in deliveries] == [AdStatus.SENT, AdStatus.SENT, AdStatus.APPROVED, AdStatus.APPROVED]
+    assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN, "the previous handler is put back"
+
+
+@pytest.mark.django_db
+def test_sigterm_while_idle_ends_the_command_without_waiting_out_the_poll(ignored_sigterm):
+    slept = []
+
+    def nap(seconds):
+        slept.append(seconds)
+        assert len(slept) == 1, "slept again after SIGTERM"
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    with patch("marketplace.management.commands.run_sender.sleep", side_effect=nap):
+        call_command("run_sender")
+
+    assert slept == [1]
