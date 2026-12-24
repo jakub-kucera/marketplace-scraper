@@ -83,6 +83,10 @@ install no handler: as PID 1 they would ignore SIGTERM and be killed when the gr
 - **A site at a time.** `ASYNC_SCRAPER_SITES` names the marketplaces that run on the async runner,
   and the existing runner skips them. Switching, and rolling back, is a settings edit rather than a
   deploy. Cycle time per marketplace is read from the Market page before and after.
+  **Redeploying a tag from before the async runner needs that rollback first:** empty the setting,
+  then `docker compose rm -sf marketplace_scraper_async`. The older compose file does not know the
+  service, so `docker compose down` leaves it running, and the older `run_scraper` ignores the
+  setting, so both would scrape the same marketplace.
 
 ## 4. Phases and PRs
 

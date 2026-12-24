@@ -6,6 +6,7 @@ from time import strftime, sleep
 from django.conf import settings
 from django.core.management.base import BaseCommand
 
+from marketplace.scraping.aio.sites import validate_async_sites
 from marketplace.scraping.runner import ScrapeRunner
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,9 @@ class Command(BaseCommand):
 
 
     def handle(self, *args, **options):
+        # Before anything else, and outside the restart loop below, which would otherwise swallow
+        # it and retry a bad configuration forever: the async runner refuses the same values.
+        validate_async_sites(settings.ASYNC_SCRAPER_SITES)
         if not os.path.exists(settings.LOG_DIRECTORY_PATH):
             os.makedirs(settings.LOG_DIRECTORY_PATH)
 

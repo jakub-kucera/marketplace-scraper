@@ -301,6 +301,35 @@ ZERO_NEW_ADS_ALERT_THRESHOLD = env("ZERO_NEW_ADS_ALERT_THRESHOLD", default=10)
 QUERY_FAILURE_ALERT_THRESHOLD = env("QUERY_FAILURE_ALERT_THRESHOLD", default=3)
 
 # ---------------------------------------------------------------------------
+# Async scraper (marketplace/scraping/aio/)
+# ---------------------------------------------------------------------------
+
+#: The marketplaces `run_scraper_async` can take over: the ones with an adapter in
+#: `marketplace/scraping/aio/sites.py` (a test keeps the two in step). Vinted has none and stays
+#: on the old runner.
+ASYNC_SCRAPER_SITE_CHOICES: Final[frozenset[str]] = frozenset({"bazos", "bazos_api", "sbazar"})
+
+
+def parse_async_scraper_sites(raw: str) -> frozenset[str]:
+    """A comma-separated list of names, stripped. Never raises, and does not check them.
+
+    Every process in the stack reads this `.env`, so a value refused here would stop the filter, the
+    sender, the server and the job cluster along with the two scrapers, and notifications with them.
+    `marketplace.scraping.aio.sites.validate_async_sites` is the check, and only `run_scraper` and
+    `run_scraper_async` call it.
+    """
+    return frozenset(name.strip() for name in raw.split(",") if name.strip())
+
+
+#: A marketplace named here is scraped by `run_scraper_async` and skipped by `run_scraper`;
+#: one that is not, the other way round. Empty by default, which is today's behaviour. The names are
+#: as written in `.env`: the two scraper commands refuse any the async runner cannot take.
+ASYNC_SCRAPER_SITES: Final[frozenset[str]] = parse_async_scraper_sites(env("ASYNC_SCRAPER_SITES", default=""))
+
+#: Where `run_scraper_async --shadow` records the ad ids it parsed, one JSON line per query per pass.
+ASYNC_SHADOW_LOG_PATH = env("ASYNC_SHADOW_LOG_PATH", default="logs/async_shadow.jsonl")
+
+# ---------------------------------------------------------------------------
 # Log/history retention (marketplace/housekeeping.py)
 # ---------------------------------------------------------------------------
 
