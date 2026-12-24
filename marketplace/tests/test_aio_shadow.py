@@ -253,11 +253,89 @@ def test_an_ad_with_fewer_than_two_later_passes_and_no_sighting_is_pending_not_m
     q = make_query("a", "bazos")
     delivered(q, 1, 60)
     delivered(q, 2, 60)
-    passes = [shadow_pass("bazos", q, 10, {2}), shadow_pass("bazos", q, 70, {1})]
+    passes = [shadow_pass("bazos", q, 10, {3}), shadow_pass("bazos", q, 70, {1})]
 
     (report,) = compare(passes, at(0))
 
-    assert (report.hits, len(report.misses), report.pending) == (1, 0, 1), "ad 2 is only in a pass that began before it was stored"
+    assert (report.hits, len(report.misses), report.pending) == (1, 0, 1)
+
+
+def test_an_ad_the_shadow_saw_before_the_live_runner_stored_it_is_seen(shadow_log):
+    q = make_query("a", "bazos")
+    delivered(q, 1, 60)
+    passes = [shadow_pass("bazos", q, 10, {1}), shadow_pass("bazos", q, 70, set()), shadow_pass("bazos", q, 100, set())]
+
+    (report,) = compare(passes, at(0))
+
+    assert (report.hits, report.misses) == (1, [])
+
+
+def live_pass(query: Query, minutes: int, first_id: int, count: int, *, spacing_seconds: int = 1) -> None:
+    """One successful pass of the live runner that stored `count` ads, newest first."""
+    for position in range(count):
+        delivered(query, first_id + position, minutes)
+        AdDelivery.objects.filter(ad__external_id=first_id + position, query=query).update(
+            created=at(minutes) + timedelta(seconds=position * spacing_seconds))
+    QueryRun.objects.create(query=query, run_start=at(minutes) - timedelta(seconds=5),
+                            run_end=at(minutes) + timedelta(seconds=count * spacing_seconds + 5))
+
+
+def test_ads_below_the_page_a_shadow_walk_stops_on_are_reported_apart_from_misses(shadow_log):
+    """The live runner has stored page 1 by then, so the shadow meets a known ad there and stops."""
+    q = make_query("a", "bazos")
+    live_pass(q, 5, first_id=1, count=30)
+    first_page = set(range(1, 21))
+    passes = [shadow_pass("bazos", q, 10, first_page), shadow_pass("bazos", q, 40, first_page)]
+
+    (report,) = compare(passes, at(0))
+
+    assert (report.hits, len(report.misses), report.out_of_reach) == (20, 0, 10)
+    assert report.recall == 1.0
+
+
+def test_ads_stored_since_push_older_ones_out_of_reach(shadow_log):
+    q = make_query("a", "bazos")
+    live_pass(q, 5, first_id=1, count=12)
+    live_pass(q, 20, first_id=101, count=15)
+    page = set(range(101, 116)) | set(range(1, 6))
+    passes = [shadow_pass("bazos", q, 30, page), shadow_pass("bazos", q, 60, page)]
+
+    (report,) = compare(passes, at(0))
+
+    assert (report.hits, len(report.misses), report.out_of_reach) == (20, 0, 7)
+
+
+def test_an_ad_the_shadow_should_have_reached_is_still_a_miss(shadow_log):
+    q = make_query("a", "bazos")
+    live_pass(q, 5, first_id=1, count=30)
+    dropped_rows = set(range(1, 21)) - {7, 20}
+    passes = [shadow_pass("bazos", q, 10, dropped_rows), shadow_pass("bazos", q, 40, dropped_rows)]
+
+    (report,) = compare(passes, at(0))
+
+    assert [m.external_id for m in report.misses] == [7, 20], "a pass that read a short page does not excuse itself"
+    assert report.out_of_reach == 10
+
+
+def test_one_pass_that_could_have_reached_the_ad_makes_it_a_miss(shadow_log):
+    q = make_query("a", "bazos")
+    live_pass(q, 5, first_id=1, count=30)
+    passes = [shadow_pass("bazos", q, 10, set(range(1, 21))), shadow_pass("bazos", q, 40, set(range(1, 26)) | set(range(900, 915)))]
+
+    (report,) = compare(passes, at(0))
+
+    assert [m.external_id for m in report.misses] == [26, 27, 28, 29, 30]
+
+
+def test_an_ad_no_recorded_live_pass_explains_is_a_miss(shadow_log):
+    q = make_query("a", "bazos")
+    live_pass(q, 5, first_id=1, count=30)
+    QueryRun.objects.all().delete()
+    passes = [shadow_pass("bazos", q, 10, set(range(1, 21))), shadow_pass("bazos", q, 40, set(range(1, 21)))]
+
+    (report,) = compare(passes, at(0))
+
+    assert (len(report.misses), report.out_of_reach) == (10, 0)
 
 
 def test_ads_stored_before_since_and_first_run_suppressions_are_not_counted(shadow_log):
@@ -329,8 +407,8 @@ def test_compare_shadow_prints_recall_per_site_and_per_query_and_lists_the_miss(
 
     output = run_command("--since", T0.isoformat())
 
-    assert re.search(r"^bazos +recall 66\.7%   2 seen, 1 missed, 0 pending$", output, re.M)
-    assert re.search(r"^sbazar +recall 100\.0%   1 seen, 0 missed, 0 pending$", output, re.M)
+    assert re.search(r"^bazos +recall 66\.7%   2 seen, 1 missed, 0 pending, 0 out of reach$", output, re.M)
+    assert re.search(r"^sbazar +recall 100\.0%   1 seen, 0 missed, 0 pending, 0 out of reach$", output, re.M)
     assert f"query {a.pk}" in output and "thinkpad" in output and f"query {b.pk}" in output
     assert "Missed" in output and f"bazos query {a.pk} ad 5, stored" in output
     assert "ad 1," not in output and "ad 9," not in output, "only the miss is listed"

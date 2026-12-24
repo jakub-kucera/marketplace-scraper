@@ -17,12 +17,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from marketplace.models import AdDelivery, AdStatus
+from marketplace.const import API_PAGE_SIZE, PAGE_SIZE, SBAZAR_PAGE_SIZE
+from marketplace.models import AdDelivery, AdStatus, QueryRun
 
 logger = logging.getLogger(__name__)
 
 #: How many shadow passes after an ad was stored are allowed to find it before it counts as missed.
 PASSES_TO_FIND = 2
+SITE_PAGE_SIZE = {"bazos": PAGE_SIZE, "bazos_api": API_PAGE_SIZE, "sbazar": SBAZAR_PAGE_SIZE}
 
 
 class NullWriter:
@@ -116,6 +118,7 @@ class QueryRecall:
     query_id: int
     hits: int = 0
     pending: int = 0
+    out_of_reach: int = 0
     misses: list[Miss] = field(default_factory=list)
 
     @property
@@ -127,12 +130,31 @@ class QueryRecall:
         return self.hits / self.judged if self.judged else None
 
 
+def _out_of_reach(
+    created: datetime, shadow: ShadowPass, stored_at: list[datetime], live_runs: list[tuple[datetime, datetime]]
+) -> bool:
+    """Whether at least a page of newer ads sat above this one when `shadow` read the listing.
+
+    Sites list newest first and the live walk stores in that order, so what is newer is what the
+    same live pass stored before this ad, plus everything later passes stored. A full page is the
+    floor however little the shadow read, or a parser dropping rows would excuse its own misses.
+    """
+    run = next(((start, end) for start, end in live_runs if start <= created <= end), None)
+    if run is None:
+        return False
+    start, end = run
+    above = sum(1 for moment in stored_at if start <= moment < created or end < moment < shadow.started_at)
+    return above >= max(len(shadow.external_ids), SITE_PAGE_SIZE[shadow.site])
+
+
 def compare(passes: list[ShadowPass], since: datetime, site: str | None = None) -> list[QueryRecall]:
     """Per query in the log: of the ads the live runner stored since `since`, how many the shadow saw.
 
     An ad counts as seen if its id is in that query's shadow lines for either of the next
-    `PASSES_TO_FIND` passes that started after it was stored. With fewer passes than that after it
-    and none of them containing it, it is *pending*, not missed: the shadow has not had its chances.
+    `PASSES_TO_FIND` passes that started after it was stored, or for any pass before that. With fewer
+    later passes than that and no sighting, it is *pending*, not missed: the shadow has not had its
+    chances. One that sat below the page those passes stopped on is *out of reach*: the live runner
+    had already stored the ads above it, so the shadow met a known ad and rightly stopped.
     Deliveries from a first run (SUPPRESSED with no reason) are left out, since the shadow walk
     stops where the live one has already been and cannot be expected to re-see a whole catalog.
     """
@@ -149,19 +171,37 @@ def compare(passes: list[ShadowPass], since: datetime, site: str | None = None) 
         .select_related("ad")
         .order_by("query_id", "created", "pk")
     )
+    stored_at: dict[int, list[datetime]] = {}
+    for query_id, created in (
+        AdDelivery.objects.filter(query_id__in=by_query).order_by("created").values_list("query_id", "created")
+    ):
+        stored_at.setdefault(query_id, []).append(created)
+    live_runs: dict[int, list[tuple[datetime, datetime]]] = {}
+    for query_id, start, end in (
+        QueryRun.objects.filter(query_id__in=by_query, run_end__gte=since).values_list("query_id", "run_start", "run_end")
+    ):
+        if end is not None:
+            live_runs.setdefault(query_id, []).append((start, end))
+
     reports = {query_id: QueryRecall(site=lines[0].site, query_id=query_id) for query_id, lines in by_query.items()}
     for delivery in deliveries:
         report = reports[delivery.query_id]
-        later = [p for p in by_query[delivery.query_id] if p.started_at >= delivery.created][:PASSES_TO_FIND]
-        if any(delivery.ad.external_id in p.external_ids for p in later):
+        lines = by_query[delivery.query_id]
+        later = [p for p in lines if p.started_at >= delivery.created][:PASSES_TO_FIND]
+        if any(delivery.ad.external_id in p.external_ids for p in lines if p.started_at < delivery.created or p in later):
             report.hits += 1
-        elif len(later) >= PASSES_TO_FIND:
+        elif len(later) < PASSES_TO_FIND:
+            report.pending += 1
+        elif all(
+            _out_of_reach(delivery.created, p, stored_at[delivery.query_id], live_runs.get(delivery.query_id, []))
+            for p in later
+        ):
+            report.out_of_reach += 1
+        else:
             report.misses.append(Miss(
                 site=report.site, query_id=delivery.query_id, external_id=delivery.ad.external_id,
                 stored_at=delivery.created, passes_checked=tuple(p.started_at for p in later),
             ))
-        else:
-            report.pending += 1
     return sorted(reports.values(), key=lambda r: (r.site, r.query_id))
 
 
@@ -172,12 +212,16 @@ def format_report(reports: list[QueryRecall], since: datetime, labels: dict[int,
         mine = [r for r in reports if r.site == site]
         hits, misses = sum(r.hits for r in mine), sum(len(r.misses) for r in mine)
         pending = sum(r.pending for r in mine)
-        lines.append(f"{site:10s} recall {_percent(hits, hits + misses)}   {hits} seen, {misses} missed, {pending} pending")
+        out_of_reach = sum(r.out_of_reach for r in mine)
+        lines.append(
+            f"{site:10s} recall {_percent(hits, hits + misses)}   {hits} seen, {misses} missed, {pending} pending, "
+            f"{out_of_reach} out of reach"
+        )
         for report in mine:
             label = labels.get(report.query_id, "")
             lines.append(
                 f"  query {report.query_id:<5d} {_percent(report.hits, report.judged):>6s}   {report.hits} seen, "
-                f"{len(report.misses)} missed, {report.pending} pending   {label}"
+                f"{len(report.misses)} missed, {report.pending} pending, {report.out_of_reach} out of reach   {label}"
             )
     if not reports:
         lines.append("No shadow passes match.")
