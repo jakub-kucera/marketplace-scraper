@@ -4,9 +4,10 @@ from datetime import datetime
 
 import requests
 from django.db import DatabaseError
-from django.db.models import Max
+from django.db.models import Max, Min
+from django.utils import timezone
 
-from marketplace.const import MAX_NEW_ADS_NOTIFIED_PER_PASS, NEW_PRODUCT_LOAD_MAX
+from marketplace.const import INTERRUPTED_WALK_GIVE_UP, MAX_NEW_ADS_NOTIFIED_PER_PASS, NEW_PRODUCT_LOAD_MAX
 from marketplace.geo import ensure_postal_code, parse_postal_code
 from marketplace.models import Ad, AdDelivery, AdStatus, Marketplace, PriceChange, Query, QueryRun
 from marketplace.scraping.bazos.bazos_api_scraper import BazosApiScraper
@@ -40,11 +41,14 @@ def get_scraper(marketplace: str, session: requests.Session) -> MarketplaceScrap
 
 
 class QueryRunner:
-    def __init__(self, query: Query, session: requests.Session):
+    def __init__(self, query: Query, session: requests.Session, new_ads_before: int = 0):
+        """`new_ads_before` is what earlier attempts of this pass stored, since the notification cap is
+        per pass and a retry reads on past those."""
         self.query = query
         self.session = session
         self.scraper: MarketplaceScraper = get_scraper(query.marketplace, session)
         self.new_product_counter = 0
+        self.new_ads_before = new_ads_before
         #: New ads this pass that were recorded but deliberately not notified.
         self.flood_suppressed_counter = 0
         self.rows_seen_counter = 0
@@ -63,13 +67,31 @@ class QueryRunner:
         )
 
     def _last_completed_run_end(self) -> datetime | None:
-        """None when no run is on record, and the walk then stops at any known ad. `run_end` as well
-        as `success`, which a run killed midway still carries from the row's default."""
-        return (
+        """None means "stop at any known ad": no completed run is on record, or this query has been
+        failing for so long that it has to give up on what is below.
+
+        `new_ads_count` is set only when a walk returned. `success` is True from the start, and an
+        interrupt sets `run_end` as well.
+        """
+        last = (
             QueryRun.objects
-            .filter(query=self.query, success=True, run_end__isnull=False)
+            .filter(query=self.query, success=True, new_ads_count__isnull=False)
             .aggregate(last=Max("run_end"))["last"]
         )
+        if last is None:
+            return None
+        oldest = (
+            AdDelivery.objects
+            .filter(query=self.query, created__gt=last)
+            .aggregate(oldest=Min("created"))["oldest"]
+        )
+        if oldest is not None and timezone.now() - oldest > INTERRUPTED_WALK_GIVE_UP:
+            logger.warning(
+                "Query %s has not completed a run since %s, giving up on the ads below its failed walks",
+                self.query, last,
+            )
+            return None
+        return last
 
     def _resolve_ad(self, product: Ad) -> Ad:
         """Global listing identity, shared across queries."""
@@ -110,7 +132,7 @@ class QueryRunner:
         # detail fetch is skipped with it: 1 500 paced GETs is over an hour of Tor traffic
         # spent enriching ads that are not being delivered. `fetch_full_description` can
         # fill them in later if one turns out to matter.
-        flooding = self.new_product_counter >= MAX_NEW_ADS_NOTIFIED_PER_PASS
+        flooding = self.new_ads_before + self.new_product_counter >= MAX_NEW_ADS_NOTIFIED_PER_PASS
         if self.query.load_full_description and ad.full_description is None and not flooding:
             self.scraper.load_full_description(ad)
             ad.save()
@@ -268,6 +290,7 @@ class QueryRunner:
                 continue
 
             if last_completed is not None and known_delivery.created > last_completed:
+                known_streak = 0  # as when the failed walk met it as new
                 continue
 
             known_streak += 1

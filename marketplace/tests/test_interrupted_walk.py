@@ -10,9 +10,9 @@ from unittest.mock import patch
 import pytest
 from django.utils import timezone
 
-from marketplace.const import MAX_BLACKLIST_RETRIES
+from marketplace.const import INTERRUPTED_WALK_GIVE_UP, MAX_BLACKLIST_RETRIES, MAX_NEW_ADS_NOTIFIED_PER_PASS
 from marketplace.exceptions import MarketplaceBlockedError
-from marketplace.models import AdDelivery, QueryRun
+from marketplace.models import AdDelivery, AdStatus, Query, QueryRun
 from marketplace.scraping.bazos.bazos_scraper import BazosScraper
 from marketplace.scraping.query_runner import QueryRunner
 from marketplace.tests.test_runner_blacklist import make_runner, run_one_pass
@@ -23,15 +23,20 @@ OLD, OLDER = 101, 100
 
 
 @pytest.fixture
-def listing(query, make_ad, make_delivery):
+def listing(query, category, make_ad, make_delivery):
     """The site, newest first: four new ads over two pages, then two a completed run stored."""
+    other = Query.objects.create(text="other", category=category, location_center="", location_radius=25,
+                                 price_lower=0, price_upper=0, enabled=False)
     hour_ago = timezone.now() - timedelta(hours=1)
     for bazos_id in (OLDER, OLD):
         ad = make_ad(query, bazos_id=bazos_id)
         ad.save()
         delivery = make_delivery(ad, query)
-        AdDelivery.objects.filter(pk=delivery.pk).update(created=hour_ago)
-    QueryRun.objects.create(query=query, run_start=hour_ago - timedelta(minutes=1), run_end=hour_ago)
+        AdDelivery.objects.filter(pk=delivery.pk).update(created=hour_ago - 3 * INTERRUPTED_WALK_GIVE_UP)
+    QueryRun.objects.create(query=query, run_start=hour_ago - timedelta(minutes=1), run_end=hour_ago, new_ads_count=2)
+    # Another query's later run says nothing about this one.
+    later = timezone.now() + timedelta(hours=1)
+    QueryRun.objects.create(query=other, run_start=later, run_end=later, new_ads_count=0)
     return Site(lambda bazos_id: make_ad(query, bazos_id=bazos_id))
 
 
@@ -87,11 +92,13 @@ def test_the_next_pass_recovers_what_a_failed_one_never_reached(query, listing, 
     assert stored(query) == EVERYTHING
 
 
-def test_a_process_killed_mid_walk_is_not_taken_for_a_completed_run(query, listing):
-    """`success` defaults to True and the row is saved at the start, so only `run_end` tells."""
+@pytest.mark.parametrize("run_end", [None, timezone.now], ids=["killed", "interrupted"])
+def test_a_process_stopped_mid_walk_is_not_taken_for_a_completed_run(query, listing, run_end):
+    """`success` defaults to True and the row is saved at the start. An interrupt even sets `run_end`,
+    so only `new_ads_count` tells."""
     listing.failures = [ConnectionError("killed")]
     scrape_pass(listing)
-    QueryRun.objects.filter(success=False).update(success=True, error=None, run_end=None)
+    QueryRun.objects.filter(success=False).update(success=True, error=None, run_end=run_end and run_end())
 
     scrape_pass(listing)
 
@@ -113,3 +120,65 @@ def test_a_query_with_no_completed_run_on_record_stops_at_the_first_known_ad(que
         QueryRunner(query, None).run_existing_query()
 
     assert listing.read == [205]
+
+
+def test_the_notification_cap_holds_across_the_attempts_of_one_pass(query, make_ad, listing):
+    ads = range(1000, 940, -1)
+
+    def blocked_ten_rows_deeper_each_time(_scraper, _query):
+        listing.read = []
+        depth = 10 * next(attempt)
+        for bazos_id in ads:
+            if len(listing.read) == depth:
+                raise MarketplaceBlockedError()
+            listing.read.append(bazos_id)
+            yield make_ad(query, bazos_id=bazos_id)
+
+    attempt = iter(range(1, MAX_BLACKLIST_RETRIES + 1))
+    with patch.object(BazosScraper, "run_query", autospec=True, side_effect=blocked_ten_rows_deeper_each_time):
+        run_one_pass(make_runner())
+
+    new = AdDelivery.objects.filter(query=query, ad__external_id__in=ads)
+    assert new.count() == 60
+    assert new.exclude(status=AdStatus.SUPPRESSED).count() == MAX_NEW_ADS_NOTIFIED_PER_PASS
+
+
+def test_a_walk_that_keeps_failing_gives_up_on_what_is_below(query, listing):
+    """One listing the parser cannot read would otherwise fail the query until it is taken down."""
+    listing.failures = [AttributeError("a row nobody can parse")] * 3
+    scrape_pass(listing)
+    scrape_pass(listing)
+    assert listing.read == [205, 204]
+    assert not QueryRun.objects.filter(query=query).latest("pk").success
+
+    stored_then = AdDelivery.objects.filter(query=query, ad__external_id__in=(205, 204))
+    stored_then.update(created=timezone.now() - INTERRUPTED_WALK_GIVE_UP - timedelta(minutes=1))
+    QueryRun.objects.filter(new_ads_count=2).update(run_end=timezone.now() - 2 * INTERRUPTED_WALK_GIVE_UP)
+    scrape_pass(listing)
+
+    assert listing.read == [205]
+    assert QueryRun.objects.filter(query=query).latest("pk").success
+
+
+def test_where_old_ads_surface_among_new_ones_the_retry_still_gets_as_deep(query, listing, make_ad, make_delivery):
+    """Sbazar's order. A new ad resets the count of known ones, and must on the retry as well."""
+    hour_ago = timezone.now() - timedelta(hours=2)
+    for bazos_id in range(1, 9):
+        ad = make_ad(query, bazos_id=bazos_id)
+        ad.save()
+        AdDelivery.objects.filter(pk=make_delivery(ad, query).pk).update(created=hour_ago)
+    rows = [row for pair in zip(range(301, 309), range(1, 9)) for row in pair]
+    fail_after = iter([8, None])
+
+    def interleaved(_scraper, _query):
+        stop = next(fail_after)
+        for index, bazos_id in enumerate(rows):
+            if index == stop:
+                raise MarketplaceBlockedError()
+            yield make_ad(query, bazos_id=bazos_id)
+
+    with patch.object(BazosScraper, "run_query", autospec=True, side_effect=interleaved), \
+            patch.object(BazosScraper, "dedup_break_streak", 3, create=True):
+        run_one_pass(make_runner())
+
+    assert AdDelivery.objects.filter(query=query, ad__external_id__in=range(301, 309)).count() == 8

@@ -41,6 +41,10 @@ NEW_PRODUCT_LOAD_MAX: Final[int] = 50
 #: knows them and the next pass stays quiet — and one warning is logged. A person cannot read
 #: 1 500 notifications, so delivering them is never the useful outcome.
 MAX_NEW_ADS_NOTIFIED_PER_PASS: Final[int] = 25
+#: How long a query keeps reading past what its failed walks stored. Beyond that whatever stops
+#: the walk (a listing the parser cannot read) is there to stay, and the query would fail on every
+#: pass until it goes.
+INTERRUPTED_WALK_GIVE_UP: Final[timedelta] = timedelta(hours=24)
 
 MAX_ATTEMPTS = 5
 
