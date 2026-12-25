@@ -186,9 +186,9 @@ def test_a_failing_task_raises_rather_than_returning_quietly(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_the_cluster_runs_exactly_one_worker():
-    """JOB_QUEUE.md §2: the shared requests.Session and its Tor circuit are not safe for
-    concurrent callers. Raising this needs the `requires_bazos_session` lock first, so it is
-    pinned here rather than left to whoever next tunes throughput."""
+    """One worker keeps the two lock-free chunked jobs, the delisting sweep and the buyout
+    re-price, from overlapping and writing duplicate rows. Raising it means guarding both
+    first, so it is pinned here rather than left to whoever next tunes throughput."""
     from django.conf import settings
 
     assert settings.Q_CLUSTER["workers"] == 1

@@ -10,6 +10,7 @@ Usage:
     python manage.py run_sender --once    # process one batch and exit
 """
 import logging
+import signal
 from time import monotonic, sleep
 
 from django.core.management.base import BaseCommand
@@ -66,6 +67,7 @@ class Command(BaseCommand):
         #: would cost a migration and a write per rate limit to save, at worst, one
         #: wasted 429 after a restart.
         self._cooling: dict[int, float] = {}
+        self._stopping = False
 
     def _cooling_senders(self) -> list[int]:
         """Webhook ids still inside a Retry-After window, pruning the expired ones."""
@@ -104,6 +106,10 @@ class Command(BaseCommand):
             )
             failures: list[AdDelivery] = []
             for delivery in deliveries:
+                if self._stopping:
+                    # The ads already posted commit with this batch. Dying here instead would
+                    # roll them back to APPROVED, and the next start would post them twice.
+                    break
                 # `Query.sender` is SET_NULL, so deleting a Discord row leaves its queries
                 # pointing at nothing and their deliveries unsendable. This used to raise
                 # AttributeError inside the atomic block: the batch rolled back with the
@@ -159,11 +165,25 @@ class Command(BaseCommand):
         _announce_failures(failures)
         return len(deliveries)
 
-    def handle(self, *args, **options):
-        logger.info("run_sender started")
-        while True:
-            processed = self.run_once()
-            if options.get("once"):
+    def _request_stop(self, *_) -> None:
+        self._stopping = True
+
+    def _wait_for_work(self) -> None:
+        for _ in range(SENDER_POLL_INTERVAL):
+            if self._stopping:
                 return
-            if processed == 0:
-                sleep(SENDER_POLL_INTERVAL)
+            sleep(1)
+
+    def handle(self, *args, **options):
+        previous = signal.signal(signal.SIGTERM, self._request_stop)
+        try:
+            logger.info("run_sender started")
+            while not self._stopping:
+                processed = self.run_once()
+                if options.get("once"):
+                    return
+                if processed == 0:
+                    self._wait_for_work()
+            logger.info("run_sender stopped on SIGTERM")
+        finally:
+            signal.signal(signal.SIGTERM, previous)

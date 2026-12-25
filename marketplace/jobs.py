@@ -15,7 +15,7 @@ Two rules this module keeps:
   Scheduled tasks. It still ends in a red row if the deferrals run out.
 - **Nothing here holds the Tor session open across tasks.** Each task builds what it needs
   and drops it, so the single worker's serialisation (`Q_CLUSTER["workers"] = 1`) is the
-  only concurrency control required — see JOB_QUEUE.md §2.
+  only concurrency control required — see the `Q_CLUSTER` comment in scraper/settings.py.
 """
 import logging
 from datetime import time, timedelta
@@ -275,10 +275,10 @@ def sweep_delisted(limit: int | None = None, rounds_left: int | None = None) -> 
       ads remain due. This is what the schedule uses.
 
     Chunking is not throughput tuning; it is what stops a backfill monopolising the cluster.
-    `Q_CLUSTER["workers"] = 1` is a correctness constraint (the Tor session is not safe for
-    concurrent callers), so *every* other job waits behind this one. A ~29 000-ad backlog run
-    as a single task means an admin-triggered lookup sits behind the whole thing; run as
-    chunks, it waits about a minute.
+    `Q_CLUSTER["workers"] = 1` is a correctness constraint (it keeps this sweep and the
+    buyout re-price, both lock-free, from overlapping), so *every* other job waits behind
+    this one. A ~29 000-ad backlog run as a single task means an admin-triggered lookup sits
+    behind the whole thing; run as chunks, it waits about a minute.
 
     No offset is threaded through, and that is deliberate: a swept ad has `last_seen_at`
     stamped, so it drops out of `due_for_check()` on its own. Paginating instead would skip
