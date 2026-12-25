@@ -163,12 +163,13 @@ class ScrapeRunner:
         `IPChanger.get_current_ip`). An empty `exit_ip` on a successful run means "not
         knowable", not "not looked up".
         """
+        new_ads_before = 0
         for attempt in range(1, MAX_BLACKLIST_RETRIES + 1):
             query_run = QueryRun(query=query, run_start=datetime.now(timezone.utc))
             query_run.save()
             try:
                 assert self.ip_changer.session is not None
-                query_runner = QueryRunner(query, self.ip_changer.session)
+                query_runner = QueryRunner(query, self.ip_changer.session, new_ads_before)
                 new_products_count = query_runner.run()
                 query.save()
                 query_run.new_ads_count = new_products_count
@@ -176,6 +177,7 @@ class ScrapeRunner:
                     query, query_runner.rows_seen_counter, new_products_count
                 )
             except MarketplaceBlockedError as e:
+                new_ads_before += query_runner.new_product_counter
                 query_run.success = False
                 query_run.error = f"{type(e).__name__}: {e}"
                 query_run.exit_ip = e.exit_ip
