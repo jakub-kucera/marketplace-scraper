@@ -182,3 +182,24 @@ def test_where_old_ads_surface_among_new_ones_the_retry_still_gets_as_deep(query
         run_one_pass(make_runner())
 
     assert AdDelivery.objects.filter(query=query, ad__external_id__in=range(301, 309)).count() == 8
+
+
+def test_after_a_long_outage_a_blocked_pass_still_recovers_what_it_had_stored_itself(query, listing, make_ad):
+    listing.failures = [ConnectionError("the Pi lost power")]
+    scrape_pass(listing)
+    long_ago = timezone.now() - INTERRUPTED_WALK_GIVE_UP - timedelta(hours=1)
+    AdDelivery.objects.filter(query=query, ad__external_id__in=(205, 204)).update(created=long_ago)
+    QueryRun.objects.filter(new_ads_count=2).update(run_end=long_ago - timedelta(hours=1))
+    blocks = iter([True, False])
+
+    def backlog(_scraper, _query):
+        block = next(blocks)
+        for bazos_id in (304, 303, 302, 301, 205, 204):
+            if bazos_id == 302 and block:
+                raise MarketplaceBlockedError()
+            yield make_ad(query, bazos_id=bazos_id)
+
+    with patch.object(BazosScraper, "run_query", autospec=True, side_effect=backlog):
+        run_one_pass(make_runner())
+
+    assert stored(query)[:4] == [304, 303, 302, 301]

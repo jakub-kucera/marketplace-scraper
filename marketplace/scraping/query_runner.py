@@ -4,7 +4,7 @@ from datetime import datetime
 
 import requests
 from django.db import DatabaseError
-from django.db.models import Max, Min
+from django.db.models import Max
 from django.utils import timezone
 
 from marketplace.const import INTERRUPTED_WALK_GIVE_UP, MAX_NEW_ADS_NOTIFIED_PER_PASS, NEW_PRODUCT_LOAD_MAX
@@ -66,32 +66,21 @@ class QueryRunner:
             .first()
         )
 
-    def _last_completed_run_end(self) -> datetime | None:
-        """None means "stop at any known ad": no completed run is on record, or this query has been
-        failing for so long that it has to give up on what is below.
+    def _caught_up_to(self) -> datetime | None:
+        """Known ads stored after this don't stop the walk. None, with no completed run on record,
+        means that every known ad does.
 
         `new_ads_count` is set only when a walk returned. `success` is True from the start, and an
         interrupt sets `run_end` as well.
         """
-        last = (
+        last_completed = (
             QueryRun.objects
             .filter(query=self.query, success=True, new_ads_count__isnull=False)
             .aggregate(last=Max("run_end"))["last"]
         )
-        if last is None:
+        if last_completed is None:
             return None
-        oldest = (
-            AdDelivery.objects
-            .filter(query=self.query, created__gt=last)
-            .aggregate(oldest=Min("created"))["oldest"]
-        )
-        if oldest is not None and timezone.now() - oldest > INTERRUPTED_WALK_GIVE_UP:
-            logger.warning(
-                "Query %s has not completed a run since %s, giving up on the ads below its failed walks",
-                self.query, last,
-            )
-            return None
-        return last
+        return max(last_completed, timezone.now() - INTERRUPTED_WALK_GIVE_UP)
 
     def _resolve_ad(self, product: Ad) -> Ad:
         """Global listing identity, shared across queries."""
@@ -247,7 +236,7 @@ class QueryRunner:
         Ads stored since the query's last completed run don't count. A walk that failed partway
         stored them and never read what was below, so stopping at one would lose that for good.
         """
-        last_completed = self._last_completed_run_end()
+        caught_up_to = self._caught_up_to()
         dedup_break_streak = getattr(self.scraper, "dedup_break_streak", 1)
         known_streak = 0
         for product in self.scraper.run_query(self.query):
@@ -289,7 +278,7 @@ class QueryRunner:
                 logger.debug("TOP product — continuing")
                 continue
 
-            if last_completed is not None and known_delivery.created > last_completed:
+            if caught_up_to is not None and known_delivery.created > caught_up_to:
                 known_streak = 0  # as when the failed walk met it as new
                 continue
 
