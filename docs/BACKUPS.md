@@ -1,7 +1,7 @@
 ---
 title: Database Backups — Options & Recommendation
 status: shipped
-updated: 2026-09-18
+updated: 2026-12-25
 verified: 2026-09-18
 shipped_in: 1cb0178 (backup/, systemd timer, pre-migration dump in deploy.yml)
 ---
@@ -269,8 +269,8 @@ Three options, given the Pi already runs systemd (`deploy.sh` drives
 
 1. **One-shot compose container, scheduled by a systemd timer** ✅ *chosen* — the two options
    below turn out not to be exclusive, and the combination avoids the drawback of each.
-   The container is a `backup` service built from `postgres:15.2` (same image, so client and
-   server versions match by construction) that dumps and **exits**; `backup/systemd/` holds a
+   The container is a `backup` service built from `postgres:15.2-alpine` (same version, so client
+   and server match by construction) that dumps and **exits**; `backup/systemd/` holds a
    timer that runs `docker compose run --rm backup` nightly. Credentials still come from
    `env_file: .env`, and no Postgres client is installed on the host, so option 2's objections
    don't apply. The service sits behind a compose `profiles:` key so `docker compose up -d`
@@ -393,7 +393,7 @@ This is the part that's easy to get wrong permanently.
 `backup/systemd/`, the profiled `backup` service in `docker-compose.yml`, and the
 *Pre-migration backup* step in `.github/workflows/deploy.yml`.
 
-1. ⚠️ **Nightly `pg_dump -Fc -Z0`** from a one-shot `backup` container built on `postgres:15.2`,
+1. ⚠️ **Nightly `pg_dump -Fc -Z0`** from a one-shot `backup` container built on `postgres:15.2-alpine`,
    writing to `./backups/` on the Pi. `-Z0`, not `-Z6` — see §6.1. Scheduled by a systemd timer
    with `Persistent=true`, not a sleep loop — see §5. Code, container and unit files all verified
    present (`backup/backup.sh`, `backup/systemd/`, `docker-compose.yml` `profiles: ["backup"]`).
